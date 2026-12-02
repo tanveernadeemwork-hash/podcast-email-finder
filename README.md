@@ -83,3 +83,17 @@ site has no agent roster, `crawl` treats the firm's own website as the agents' s
 gives the firm's general email to the broker who runs it, and lists the other
 licensees from the license data. Each row also reports "Selling evidence on site"
 (property prices and sold or listed wording), to check the firm is actually selling.
+
+## Selling activity (`activity`)
+
+```bash
+python agents.py activity https://www.homelight.com/agents/... https://www.redfin.com/real-estate-agents/...
+```
+
+Reads public agent profiles on portals that allow it (HomeLight, Redfin, HAR), after
+checking each site's robots.txt, and returns their sales figures (for example
+"Transactions 67", "144 Total Deals") plus any sale dates in the last 12 months.
+`active_last_12_months` is true with a dated recent sale and null when the page shows
+no dates (lifetime totals only). Zillow, Realtor.com, Homes.com and RateMyAgent refuse
+automated visits, so use their search result snippets instead
+(e.g. `site:zillow.com/profile "Jane Smith" Orlando`); the tool does not try to get round them.

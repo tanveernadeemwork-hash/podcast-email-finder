@@ -629,6 +629,87 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
     }
 
 
+# ------------------------------------------------------------------ selling activity
+
+# Portals that allow their public agent pages to be read. Zillow, Realtor.com,
+# Homes.com and RateMyAgent refuse automated visits: use search result snippets for those.
+OPEN_PORTALS = {"homelight.com": "HomeLight", "redfin.com": "Redfin", "har.com": "HAR"}
+ACTIVITY_RE = re.compile(
+    r"(?:(\d[\d,]*)\s+(?:total\s+)?(homes?\s+sold|transactions?|closed\s+sales?|sales|deals|"
+    r"active\s+listings?|listings?\s+sold|homes?\s+for\s+sale|sold\s+listings?)"
+    r"(?:\s+(?:in\s+the\s+)?(?:last|past)\s+(\d+)\s+(months?|years?))?)|"
+    r"(?:(transactions|homes sold|closed sales|total deals|active listings)\s*:?\s*(\d[\d,]*))",
+    re.I)
+DATE_RE = re.compile(r"\b(?:sold|closed|listed)\s+(?:on\s+)?((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+                     r"[a-z]*\.?\s+\d{1,2},?\s+20\d{2}|\d{1,2}/\d{1,2}/20\d{2})", re.I)
+_robots = {}
+
+
+def robots_allows(url):
+    from urllib.robotparser import RobotFileParser
+    root = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
+    if root not in _robots:
+        rp = RobotFileParser()
+        try:
+            r = session.get(root + "/robots.txt", timeout=TIMEOUT)
+            rp.parse(r.text.splitlines() if r.status_code == 200 else [])
+        except requests.RequestException:
+            rp.parse([])
+        _robots[root] = rp
+    return _robots[root].can_fetch(UA, url)
+
+
+def portal_activity(url):
+    """Read one public agent profile on an open portal and pull out sales evidence."""
+    d = domain_of(url)
+    portal = next((v for k, v in OPEN_PORTALS.items() if d.endswith(k)), None)
+    out = {"url": url, "portal": portal or d, "read": False, "figures": [], "recent_dates": [],
+           "note": ""}
+    if not portal:
+        out["note"] = "not an open portal; use search result snippets for this one"
+        return out
+    if not robots_allows(url):
+        out["note"] = "robots.txt does not allow this page"
+        return out
+    r = fetch(url)
+    html = r.text if r else None
+    if html and len(BeautifulSoup(html, "lxml").get_text(" ").split()) < 300:
+        html = render(url) or html  # some portals (HAR) fill the page with JavaScript
+    if not html:
+        out["note"] = "refused or down"
+        return out
+    out["read"] = True
+    text = re.sub(r"\s+", " ", BeautifulSoup(html, "lxml").get_text(" "))
+    figs = []
+    per_portal = {  # exact labels as each portal prints them
+        "HomeLight": [r"Transactions\s+(\d[\d,]*)", r"Years of Experience\s+(\d+)",
+                      r"Average Price Point\s+(\$[\d.,]+[kKmM]?)"],
+        "Redfin": [r"(\d[\d,]*)\s+Total Deals", r"(\$[\d.,]+[KMB]?)\s+Sales volume",
+                   r"(\d[\d,]*)\s+(?:homes?\s+)?sold\s+in\s+the\s+last\s+12\s+months"],
+        "HAR": [r"(\d[\d,]*)\s+(?:Listings? Sold|Homes Sold|Closed)", r"(\d[\d,]*)\s+Active Listings?"],
+    }.get(portal, [])
+    for pat in per_portal:
+        m = re.search(pat, text, re.I)
+        if m:
+            figs.append(re.sub(r"\s+", " ", m.group(0)))
+    if not figs:
+        figs = [m.group(0).strip() for m in ACTIVITY_RE.finditer(text)]
+    out["figures"] = list(dict.fromkeys(figs))[:8]
+    dates = []
+    for m in DATE_RE.finditer(text):
+        for fmt in ("%b %d, %Y", "%b %d %Y", "%B %d, %Y", "%B %d %Y", "%m/%d/%Y"):
+            try:
+                dates.append(datetime.strptime(m.group(1).replace(".", ""), fmt).date())
+                break
+            except ValueError:
+                continue
+    recent = sorted({x for x in dates if (date.today() - x).days <= 365}, reverse=True)
+    out["recent_dates"] = [x.isoformat() for x in recent[:5]]
+    # True with a dated sale or listing in the last 12 months; None when the page shows no dates
+    out["active_last_12_months"] = True if recent else None
+    return out
+
+
 # ------------------------------------------------------------------ CLI
 
 def write(rows, out):
@@ -667,6 +748,8 @@ def main():
     fd = sub.add_parser("find")
     fd.add_argument("--state", choices=["fl", "tx"], required=True)
     fd.add_argument("name")
+    ac = sub.add_parser("activity")
+    ac.add_argument("urls", nargs="+", help="agent profile URLs on HomeLight, Redfin or HAR")
     s = sub.add_parser("site")
     s.add_argument("url")
     a = ap.parse_args()
@@ -678,6 +761,8 @@ def main():
         write(roster_for(a.state, a.broker), a.out)
     elif a.cmd == "find":
         print(json.dumps(find_brokerage(a.state, a.name), indent=2))
+    elif a.cmd == "activity":
+        print(json.dumps([portal_activity(u) for u in a.urls], indent=2))
     elif a.cmd == "site":
         print(json.dumps(check_site(a.url), indent=2))
     elif a.cmd == "crawl":
