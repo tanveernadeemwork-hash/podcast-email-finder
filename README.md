@@ -97,3 +97,16 @@ checking each site's robots.txt, and returns their sales figures (for example
 no dates (lifetime totals only). Zillow, Realtor.com, Homes.com and RateMyAgent refuse
 automated visits, so use their search result snippets instead
 (e.g. `site:zillow.com/profile "Jane Smith" Orlando`); the tool does not try to get round them.
+
+## Output columns (match the Agents sheet)
+
+Each `crawl` row has: Agent, Status, Email, Years licensed, Website situation, Platform seen,
+Signals, Source, Own website (Yes / No / Broken), Website URL, IDX search on site
+(Yes / No / Not checked), Newsletter sign-up (Yes / No), Lead capture form (Yes / No),
+Social profiles, Selling evidence on site, License number, Service fit and Website opening
+line, plus helper fields (Other emails, Signal count, License match, Dead emails).
+
+Service fit lists the offers that match what was seen, most important first:
+Website build + IDX (no site or broken site), IDX integration (site without listing
+search), Website refresh (DIY builder or out-of-date copyright), Email newsletter,
+CRM and follow-up (no CRM platform), Lead capture forms, Social media.

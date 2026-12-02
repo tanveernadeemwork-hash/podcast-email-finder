@@ -341,6 +341,8 @@ VENDOR_HOMES = {"luxurypresence.com", "realgeeks.com", "agentimage.com", "places
                 "agentfire.com", "easyagentpro.com", "inside.re", "kunversion.com"}
 SOCIAL = {"facebook": "facebook.com", "instagram": "instagram.com", "linkedin": "linkedin.com",
           "youtube": "youtube.com", "tiktok": "tiktok.com", "x": "x.com/"}
+IDX_RE = re.compile(r"idxbroker|showcaseidx|ihomefinder|diverse-solutions|dsidxpress|realtyna|"
+                    r"idx-|/idx/|wolfnet|flexmls\.com/|mlsimport|buying-buddy|optimal ?idx", re.I)
 NEWSLETTER_RE = re.compile(r"newsletter|subscribe|sign up for (our|my) (updates|emails|market)|"
                            r"market (report|update)s? (in|to) your inbox|join (our|my) (list|mailing)",
                            re.I)
@@ -388,6 +390,12 @@ def check_site(url):
                                     if f.find("input", {"type": ["email", "tel"]}) or
                                     re.search(r"email|phone", str(f)[:3000], re.I))
     out["newsletter"] = bool(NEWSLETTER_RE.search(text)) and out["lead_forms"] > 0
+    # IDX: live MLS property search on the site itself
+    out["idx"] = bool(out["platform"] in CRM_PLATFORMS or out["platform"] in
+                      ("Showcase IDX", "IDX Broker", "iHomefinder", "Placester") or
+                      IDX_RE.search(low) or
+                      re.search(r"search (all )?(homes|properties|listings|the mls)|mls search|"
+                                r"property search|home search|advanced search", text, re.I))
     hrefs = [a.get("href", "").lower() for a in soup.find_all("a", href=True)]
     out["social"] = sorted({k for k, dom in SOCIAL.items() if any(dom in h for h in hrefs)})
     found, _ = emails_from_html(html)
@@ -593,6 +601,47 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
     professional = bool(live) and live[0]["platform"] in CRM_PLATFORMS and \
         live[0]["newsletter"] and len(social) >= 2
 
+    # ---- website facts and the services that would help this agent
+    s0 = live[0] if live else None
+    own_site = "No" if not agent["sites"] else ("Yes" if s0 else "Broken")
+    if own_site == "Yes" and s0.get("parked"):
+        own_site = "Broken"
+    idx = ("Yes" if s0["idx"] else "No") if s0 else ("No" if own_site != "Yes" else "Not checked")
+    newsletter = ("Yes" if s0["newsletter"] else "No") if s0 else "No"
+    lead_form = ("Yes" if (s0["lead_forms"] or (s0["platform"] in CRM_PLATFORMS)) else "No") if s0 else "No"
+    fit = []
+    site_dom = domain_of(s0["url"]) if s0 else ""
+    if own_site in ("No", "Broken"):
+        fit.append("Website build + IDX")
+    else:
+        if idx == "No":
+            fit.append("IDX integration")
+        if s0["platform"] in ("Wix", "Squarespace", "GoDaddy builder", "Weebly") or \
+                (s0["copyright_year"] and s0["copyright_year"] <= THIS_YEAR - 2):
+            fit.append("Website refresh")
+    if newsletter == "No":
+        fit.append("Email newsletter")
+    if not (s0 and s0["platform"] in CRM_PLATFORMS):
+        fit.append("CRM and follow-up")
+    if lead_form == "No" and own_site == "Yes":
+        fit.append("Lead capture forms")
+    social_set = set(agent["social"]) | {x for s in live for x in s["social"]}
+    if not social_set:
+        fit.append("Social media")
+    brokerage_name = agent.get("brokerage", "") or "your brokerage"
+    if own_site == "No":
+        web_line = f"I noticed your main page online is your profile on {brokerage_name}'s website."
+    elif own_site == "Broken":
+        web_line = f"I noticed {', '.join(sorted(domain_of(x) for x in agent['sites']))} is not loading at the moment."
+    elif idx == "No":
+        web_line = f"I noticed visitors to {site_dom} cannot search current listings on the site itself."
+    elif "Website refresh" in fit:
+        web_line = f"I noticed {site_dom} is built on {s0['platform'] or 'a site builder'}" + \
+            (f" and still shows {s0['copyright_year']}." if s0["copyright_year"] and
+             s0["copyright_year"] <= THIS_YEAR - 2 else ".")
+    else:
+        web_line = ""
+
     lic = roster_idx.get(norm_name(agent["name"]))
     elsewhere = None
     if not lic and state in ("fl", "tx"):
@@ -617,15 +666,21 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
         "Signals": "; ".join(signals),
         "Signal count": len(signals),
         "Source": agent["profile"] or "",
-        "Own site": ", ".join(sorted(agent["sites"])),
-        "Social": ", ".join(sorted(social)),
-        "License": (lic or elsewhere)["license"] if (lic or elsewhere) else "",
+        "Own website": own_site,
+        "Website URL": (s0["url"] if s0 else ", ".join(sorted(agent["sites"]))),
+        "IDX search on site": idx,
+        "Newsletter sign-up": newsletter,
+        "Lead capture form": lead_form,
+        "Social profiles": ", ".join(sorted(social)) or "None found",
+        "Selling evidence on site": (f"{s0['listing_prices']} prices, "
+                                     f"{s0['sold_mentions']} sold/listed mentions") if s0 else "",
+        "License number": (lic or elsewhere)["license"] if (lic or elsewhere) else "",
+        "Service fit": "; ".join(fit),
+        "Website opening line": web_line,
         "License match": ("yes" if lic else
                           f"licensed with {elsewhere['brokerage'] or 'no current brokerage'}" if elsewhere else
                           "no roster given" if not roster_idx else "not found in license data"),
         "Dead emails": "; ".join(dead),
-        "Selling evidence on site": (f"{live[0]['listing_prices']} prices, "
-                                     f"{live[0]['sold_mentions']} sold/listed mentions") if live else "",
     }
 
 
@@ -786,6 +841,9 @@ def main():
                                        "profile": a.url, "sites": {a.url}, "social": set(site["social"]),
                                        "phones": set(), "site_check": site}
         bdom = "" if any(ag.get("site_check") for ag in agents.values()) else domain_of(a.url)
+        bname = a.brokerage_name or (roster[0]["brokerage"].title() if roster else "")
+        for ag in agents.values():
+            ag["brokerage"] = bname
         rows = [assess(ag, idx, bdom, a.state) for ag in agents.values()
                 if looks_like_name(ag["name"])]
         for row in rows:
