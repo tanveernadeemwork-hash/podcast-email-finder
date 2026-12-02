@@ -56,7 +56,7 @@ Used by the "US agent tech setup lead finder" task. It reads public pages only,
 waits between requests to the same site, and reports sites that refuse access.
 
 ```bash
-python agents.py brokerages --state fl --county Orange --min 5 --max 80   # brokerages + active agent counts
+python agents.py brokerages --state fl --county Orange --min 1 --max 80   # brokerages + active agent counts
 python agents.py find --state tx "SPROUT REALTY"                           # license number by name
 python agents.py roster --state fl --broker 1046733                        # licensed agents of one brokerage
 python agents.py crawl https://brokerage.com/our-team --state fl --broker 1046733 -o out
@@ -77,3 +77,9 @@ agents licensed with a different brokerage. It writes `out.csv` and `out.json`, 
 per agent with a status, the signals found and a signal count, plus `out_summary.json`
 with licensed agents not found on the site. It flags parked domains, and never counts
 the brokerage's general inbox as an agent's email.
+
+Small firms (up to 5 licensees, including one- and two-person brokerages): when the
+site has no agent roster, `crawl` treats the firm's own website as the agents' site,
+gives the firm's general email to the broker who runs it, and lists the other
+licensees from the license data. Each row also reports "Selling evidence on site"
+(property prices and sold or listed wording), to check the firm is actually selling.

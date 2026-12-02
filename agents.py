@@ -106,6 +106,9 @@ def looks_like_name(text):
     words = text.split()
     if not (2 <= len(words) <= 4):
         return False
+    # each word must look like part of a name: "Mary", "O'Neil", "Smith-Jones", "J."
+    if not all(re.fullmatch(r"[A-Z][a-zA-Z\-]*(?:'[A-Za-z]{2,}[a-zA-Z\-]*)?\.?|[A-Z]\.?", w) for w in words):
+        return False
     bad = {"our", "agents", "agent", "team", "contact", "view", "profile", "about",
            "search", "home", "homes", "listings", "more", "read", "meet", "the",
            "realty", "properties", "sell", "buy", "us", "join", "property", "real",
@@ -117,7 +120,10 @@ def looks_like_name(text):
            "report", "privacy", "policy", "terms", "accessibility", "sitemap", "pay", "rent",
            "request", "maintenance", "investors", "commercial", "residential", "luxury",
            "relocation", "mortgage", "calculator", "valuation", "what", "is", "my", "worth",
-           "open", "house", "houses", "news", "events", "guide", "buyers", "sellers", "of"}
+           "open", "house", "houses", "news", "events", "guide", "buyers", "sellers", "of",
+           "toll", "free", "included", "call", "today", "now", "email", "phone", "fax",
+           "click", "here", "learn", "get", "started", "welcome", "hours", "location",
+           "directions", "map", "follow", "connect", "with", "and", "or", "to", "by", "at"}
     return all(w[0].isupper() for w in words if w[0].isalpha()) and \
         not any(w.lower().strip(".,") in bad for w in words)
 
@@ -386,6 +392,10 @@ def check_site(url):
     out["social"] = sorted({k for k, dom in SOCIAL.items() if any(dom in h for h in hrefs)})
     found, _ = emails_from_html(html)
     out["emails"] = sorted(found)
+    # evidence of selling: property prices and "sold" / "just listed" wording on the site
+    out["listing_prices"] = len(set(re.findall(r"\$\s?\d{2,3},\d{3}(?:,\d{3})?", text)))
+    out["sold_mentions"] = len(re.findall(r"\b(just sold|recently sold|sold|under contract|"
+                                          r"pending|just listed|new listing)\b", text, re.I))
     return out
 
 
@@ -547,7 +557,8 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
     emails.sort(key=email_rank)
     best = emails[0] if emails else ""
 
-    site_checks = [check_site(s) for s in sorted(agent["sites"])[:2]]
+    site_checks = ([agent["site_check"]] if agent.get("site_check") else
+                   [check_site(s) for s in sorted(agent["sites"])[:2]])
     live = [s for s in site_checks if s["reachable"]]
     signals, situation = [], ""
     platform = ""
@@ -613,6 +624,8 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
                           f"licensed with {elsewhere['brokerage'] or 'no current brokerage'}" if elsewhere else
                           "no roster given" if not roster_idx else "not found in license data"),
         "Dead emails": "; ".join(dead),
+        "Selling evidence on site": (f"{live[0]['listing_prices']} prices, "
+                                     f"{live[0]['sold_mentions']} sold/listed mentions") if live else "",
     }
 
 
@@ -637,7 +650,7 @@ def main():
     b = sub.add_parser("brokerages")
     b.add_argument("--state", choices=["fl", "tx"], required=True)
     b.add_argument("--county")
-    b.add_argument("--min", type=int, default=5)
+    b.add_argument("--min", type=int, default=1)
     b.add_argument("--max", type=int, default=80)
     b.add_argument("-o", "--out", default="brokerages")
     r = sub.add_parser("roster")
@@ -671,7 +684,24 @@ def main():
         roster = roster_for(a.state, a.broker) if a.broker else []
         idx = {norm_name(x["name"]): x for x in roster}
         agents, issues = crawl_brokerage(a.url, not a.no_render)
-        rows = [assess(ag, idx, domain_of(a.url), a.state) for ag in agents.values()
+        if not any(looks_like_name(ag["name"]) for ag in agents.values()) and \
+                0 < len(roster) <= 5 and not any("parked" in i or "refused" in i for i in issues):
+            # Small firm (up to 5 licensees): no roster page; the firm's own site is theirs,
+            # and the firm's general email goes to the broker who runs it.
+            site = check_site(a.url)
+            issues.append("small firm: the brokerage website is treated as the agents' own site")
+            agents = {}
+            for lic in roster:
+                first, last = norm_name(lic["name"])
+                mine = [e for e in site["emails"]
+                        if (last and last in e.split("@")[0]) or (first and first in e.split("@")[0])]
+                is_broker = "broker" in lic.get("type", "").lower() and "sales" not in lic.get("type", "").lower()
+                emails = mine or (site["emails"][:1] if (len(roster) == 1 or is_broker) else [])
+                agents[lic["name"]] = {"name": f"{first.title()} {last.title()}", "emails": set(emails),
+                                       "profile": a.url, "sites": {a.url}, "social": set(site["social"]),
+                                       "phones": set(), "site_check": site}
+        bdom = "" if any(ag.get("site_check") for ag in agents.values()) else domain_of(a.url)
+        rows = [assess(ag, idx, bdom, a.state) for ag in agents.values()
                 if looks_like_name(ag["name"])]
         for row in rows:
             row["Brokerage"] = a.brokerage_name or (roster[0]["brokerage"] if roster else "")
