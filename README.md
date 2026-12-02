@@ -32,6 +32,10 @@ python finder.py samples/no_email_18.csv -o results
 ```
 
 Input CSV columns: `show` (required), `url`, `host`.
+
+US shows: add `--country us`. This searches the US Apple Podcasts store, skips
+Companies House, records any LLC, Inc or similar name seen on the site
+(`company_match`), and replaces the UK verdict with a CAN-SPAM reminder.
 Output: `results.csv` (one row per show) and `results.json` (all evidence).
 
 Companies House key: in a Claude cloud session it is added by the network

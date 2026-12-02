@@ -64,6 +64,9 @@ CO_NUM_RE = re.compile(
     r"(?:company|registration|registered|reg\.?|crn)[^0-9A-Za-z]{0,3}"
     r"(?:no\.?|number|num\.?|#)?\s*(?:in\s+england[^0-9]{0,40})?[:.\s]*"
     r"((?:SC|NI|OC|SO|NC)?\d{6,8})\b", re.I)
+US_ENTITY_RE = re.compile(
+    r"\b([A-Z0-9][A-Za-z0-9&'.\- ]{1,50}?,?\s(?:LLC|L\.L\.C\.|Inc\.?|Incorporated|"
+    r"Corp\.?|Corporation|PLLC|LLP|P\.C\.))(?![A-Za-z])")
 CO_NAME_RE = re.compile(
     r"\b([A-Z0-9][A-Za-z0-9&'.\- ]{1,60}?\s(?:Limited|Ltd\.?|LLP|PLC))\b")
 PAGE_HINT = re.compile(
@@ -155,10 +158,10 @@ def emails_from_html(html_text):
 
 # ---------------------------------------------------------------- feed
 
-def find_feed(show):
+def find_feed(show, country="gb"):
     r = get("https://itunes.apple.com/search",
             params={"term": show, "media": "podcast", "entity": "podcast",
-                    "country": "gb", "limit": 10})
+                    "country": country, "limit": 10})
     if not r:
         return None
     target = norm(show)
@@ -436,13 +439,13 @@ def host_is_officer(host_names, officers):
 
 # ---------------------------------------------------------------- main
 
-def process(row):
+def process(row, country="uk"):
     show = row["show"].strip()
     given_url = (row.get("url") or "").strip()
     out = {"show": show, "input_url": given_url, "issues": []}
 
     feed_url = guess_feed_from_url(given_url)
-    apple = find_feed(show)
+    apple = find_feed(show, "us" if country == "us" else "gb")
     if apple and (not feed_url or apple["match"] >= 2):
         feed_url = feed_url or apple["feed"]
         out["apple"] = apple.get("apple")
@@ -501,16 +504,30 @@ def process(row):
     out["websites"] = sorted(seen_dom)
 
     # company
-    prof, how = match_company(merged, [d.split(".")[0] for d in seen_dom])
-    out["company"] = prof
-    out["company_match"] = how
+    if country == "us":
+        names = sorted({re.sub(r"\s+", " ", m).strip()
+                        for m in US_ENTITY_RE.findall(merged["text"])}, key=len)
+        out["company"] = None
+        # page text often runs into the name, so keep its last 5 words
+        out["us_entity"] = "; ".join(dict.fromkeys(
+            " ".join(n.split()[-5:]) for n in names[:3]))
+        out["pecr"] = ("US: CAN-SPAM applies (truthful subject and sender, "
+                       "postal address, working opt-out)")
+        prof, how = None, ""
+        out["company_match"] = ""
+    else:
+        prof, how = match_company(merged, [d.split(".")[0] for d in seen_dom])
+    if country != "us":
+        out["company"] = prof
+        out["company_match"] = how
     if prof:
         out["host_is_director"] = host_is_officer(
             [out["host"], feed["owner_name"], feed["author"]], prof["officers"])
         if out["host_is_director"] and "unconfirmed" in how:
             how = how.replace("(unconfirmed)", "(host is a director)")
             out["company_match"] = how
-    out["pecr"] = pecr_verdict(prof, how)
+    if country != "us":
+        out["pecr"] = pecr_verdict(prof, how)
 
     # emails
     if feed["owner_email"] and not has_mx(domain_of(feed["owner_email"])):
@@ -532,7 +549,7 @@ def process(row):
         out["status"] = "Skip: inactive"
     elif not out["best_email"]:
         out["status"] = "No email found"
-    elif out["pecr"].startswith("OK"):
+    elif country == "us" or out["pecr"].startswith("OK"):
         out["status"] = "Ready to review"
     else:
         out["status"] = "Check company"
@@ -552,7 +569,7 @@ def to_row(r):
         "latest_title": r.get("latest_title", ""),
         "host": r.get("host", ""),
         "company": f"{co.get('name')}, {co.get('number')}, {co.get('status')}" if co else "",
-        "company_match": r.get("company_match", ""),
+        "company_match": r.get("company_match", "") or r.get("us_entity", ""),
         "host_is_director": r.get("host_is_director") or "",
         "pecr": r["pecr"],
         "agency_hints": "; ".join(r["agency_hints"]),
@@ -567,13 +584,15 @@ def main():
     ap.add_argument("input")
     ap.add_argument("-o", "--out", default="results")
     ap.add_argument("-j", "--jobs", type=int, default=6)
+    ap.add_argument("--country", choices=["uk", "us"], default="uk",
+                    help="uk: Companies House and PECR checks; us: no registry, CAN-SPAM note")
     a = ap.parse_args()
     with open(a.input, newline="", encoding="utf-8") as f:
         rows = [r for r in csv.DictReader(f) if r.get("show")]
 
     def safe(row):
         try:
-            return process(row)
+            return process(row, a.country)
         except Exception as e:  # keep the batch going
             return {"show": row["show"], "status": "Error", "issues": [repr(e)],
                     "emails": [], "pecr": "", "agency_hints": [], "producer_hints": []}
