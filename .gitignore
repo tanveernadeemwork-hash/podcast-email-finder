@@ -4,3 +4,9 @@ today.*
 results.*
 samples/out_*
 data/
+/*.csv
+/*.json
+/*.log
+/out/
+/runs/
+/work/

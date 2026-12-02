@@ -130,6 +130,18 @@ def decode_cfemail(hexstr):
         return ""
 
 
+HOSTING_EMAIL_DOMAINS = ("acast.com", "anchor.fm", "buzzsprout.com", "libsyn.com", "captivate.fm",
+                         "podbean.com", "spotify.com", "redcircle.com", "spreaker.com", "simplecast.com",
+                         "megaphone.fm", "transistor.fm", "riverside.fm", "kajabi.com", "rss.com",
+                         "omny.fm", "audioboom.com", "art19.com", "soundcloud.com", "podigee.io",
+                         "beehiiv.com", "substack.com", "fireside.fm", "pinecast.com", "castos.com")
+
+
+def is_hosting_email(e):
+    dom = e.split("@")[-1].lower()
+    return any(dom == h or dom.endswith("." + h) for h in HOSTING_EMAIL_DOMAINS)
+
+
 def extract_emails(text):
     if not text:
         return set()
@@ -141,7 +153,7 @@ def extract_emails(text):
     found = set()
     for e in EMAIL_RE.findall(t):
         e = e.strip(".").lower()
-        if not JUNK_EMAIL.search(e):
+        if not JUNK_EMAIL.search(e) and not is_hosting_email(e):
             found.add(e)
     return found
 
@@ -413,6 +425,17 @@ def ch_search_exact(name):
     return None
 
 
+GENERIC_CO_WORDS = {"podcast", "podcasts", "the", "co", "pty", "uk", "company", "group", "media",
+                    "services", "solutions", "consulting", "holdings", "digital", "studio", "studios",
+                    "and", "of", "a", "my", "our", "your", "limited", "ltd", "llp", "plc", "web", "design"}
+
+
+def plausible_company_name(name):
+    words = [w for w in re.findall(r"[A-Za-z0-9&']+", name)]
+    core = [w for w in words if w.lower() not in GENERIC_CO_WORDS]
+    return bool(core) and len(" ".join(core)) >= 4 and not name.strip().startswith(".")
+
+
 def match_company(site, hint_names):
     """Return (profile, how) using numbers on the site, names on the site,
     then the site's domain name as a last guess."""
@@ -431,6 +454,8 @@ def match_company(site, hint_names):
             if name.lower() in tried or len(tried) > 30:
                 continue
             tried.add(name.lower())
+            if not plausible_company_name(name):
+                continue
             num = ch_search_exact(name)
             if not num:
                 continue
@@ -439,14 +464,16 @@ def match_company(site, hint_names):
                 return prof, f"name '{name}' on website"
             fallback = fallback or (prof, f"name '{name}' on website")
             break  # a longer name matched; shorter endings are less specific
-    if fallback:
-        return fallback
+    # A name-only guess that finds only a dissolved or closed firm is probably the wrong firm:
+    # report "no company found" rather than a misleading SKIP.
     for name in hint_names:
-        if not name:
+        if not name or len(name) < 5 or name.lower() in GENERIC_CO_WORDS:
             continue
         num = ch_search_exact(name)
         if num:
-            return ch_profile(num), f"name match on '{name}' (unconfirmed)"
+            prof = ch_profile(num)
+            if prof and prof["status"] == "active":
+                return prof, f"name match on '{name}' (unconfirmed)"
     return None, ""
 
 
@@ -549,7 +576,8 @@ def process(row, country="uk"):
 
     # candidate emails
     cands = {}
-    if feed["owner_email"] and not JUNK_EMAIL.search(feed["owner_email"]):
+    if feed["owner_email"] and not JUNK_EMAIL.search(feed["owner_email"]) \
+            and not is_hosting_email(feed["owner_email"]):
         cands[feed["owner_email"]] = {"source": "rss_owner", "where": feed_url}
     for e in extract_emails(feed["notes"]):
         cands.setdefault(e, {"source": "episode_notes", "where": feed_url})
@@ -616,6 +644,9 @@ def process(row, country="uk"):
 
     # hints for the human / Claude review
     blob = feed["notes"] + " " + merged["text"]
+    # "Website by X Digital Agency" style credits are the web designer, not the show's owner
+    blob = re.sub(r"(website|web site|site|web design|designed|built|developed|powered|hosted)"
+                  r"\s*(by|:)[^.\n|]{0,80}", " ", blob, flags=re.I)
     out["producer_hints"] = sorted({m.group(0).strip()[:120]
                                     for m in PRODUCER_HINT.finditer(feed["notes"])})[:3]
     out["agency_hints"] = sorted({m.group(0).lower()
