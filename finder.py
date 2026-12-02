@@ -1,0 +1,596 @@
+"""Podcast contact finder.
+
+For each podcast: find its RSS feed, check it is still active, collect contact
+emails from the feed and the show's website, match the company on Companies
+House, and give a UK email-rules (PECR) verdict.
+
+Usage:
+    python finder.py input.csv -o results
+Input CSV columns: show (required), url (optional), host (optional).
+Companies House key: sent by the cloud proxy, or set COMPANIES_HOUSE_API_KEY.
+"""
+
+import argparse
+import csv
+import json
+import os
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import urljoin, urlparse
+
+import requests
+from bs4 import BeautifulSoup
+from lxml import etree
+
+ACTIVE_DAYS = 45
+TIMEOUT = 15
+# One honest identity. Sites that refuse it are reported, not worked around.
+UA = "Mozilla/5.0 (compatible; PodcastContactFinder/1.0)"
+CH_API = "https://api.company-information.service.gov.uk"
+ITUNES_NS = "http://www.itunes.com/dtds/podcast-1.0.dtd"
+CONTENT_NS = "http://purl.org/rss/1.0/modules/content/"
+
+HOSTING_DOMAINS = (
+    "buzzsprout.com", "anchor.fm", "spotify.com", "podbean.com", "libsyn.com",
+    "captivate.fm", "acast.com", "apple.com", "redcircle.com", "spreaker.com",
+    "simplecast.com", "megaphone.fm", "transistor.fm", "podomatic.com",
+    "riverside.com", "riverside.fm", "kajabi.com", "rss.com", "podnews.net",
+    "youtube.com", "google.com", "soundcloud.com", "audioboom.com",
+    "omny.fm", "art19.com", "pinecast.com", "fireside.fm", "squarespace.com",
+)
+# Sites that republish other people's podcasts; never the show's own feed.
+BAD_FEED_DOMAINS = ("booksreader.space", "thebookvoice.com", "player.fm",
+                    "podcastaddict.com", "listennotes.com", "podchaser.com")
+FREEMAIL = ("gmail.com", "googlemail.com", "hotmail.com", "hotmail.co.uk",
+            "outlook.com", "live.com", "live.co.uk", "yahoo.com", "yahoo.co.uk",
+            "icloud.com", "me.com", "aol.com", "protonmail.com", "proton.me",
+            "btinternet.com")
+JUNK_EMAIL = re.compile(
+    r"(\.(png|jpe?g|gif|webp|svg)$|example\.|domain\.com|email\.com|sentry|"
+    r"wixpress|noreply|no-reply|donotreply|privacy@anchor|"
+    r"@(anchor|buzzsprout|libsyn|captivate|acast|podbean|spotify|redcircle|"
+    r"spreaker|simplecast|megaphone|transistor|riverside|kajabi|rss)\.)",
+    re.I)
+ROLE_PREFIX = ("info", "hello", "contact", "enquiries", "enquiry", "admin",
+               "office", "support", "team", "mail", "sales", "help", "studio",
+               "podcast", "press", "media", "marketing", "accounts", "clients",
+               "recruitment", "general", "connect", "succeed")
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+CO_NUM_RE = re.compile(
+    r"(?:company|registration|registered|reg\.?|crn)[^0-9A-Za-z]{0,3}"
+    r"(?:no\.?|number|num\.?|#)?\s*(?:in\s+england[^0-9]{0,40})?[:.\s]*"
+    r"((?:SC|NI|OC|SO|NC)?\d{6,8})\b", re.I)
+CO_NAME_RE = re.compile(
+    r"\b([A-Z0-9][A-Za-z0-9&'.\- ]{1,60}?\s(?:Limited|Ltd\.?|LLP|PLC))\b")
+PAGE_HINT = re.compile(
+    r"contact|about|privacy|legal|terms|imprint|guest|team|work-with|"
+    r"sponsor|podcast|get-in-touch|enquir", re.I)
+PRODUCER_HINT = re.compile(
+    r"(produced by|production by|edited by|editing by|our producer|"
+    r"podcast production|in association with)[^.\n]{0,80}", re.I)
+AGENCY_HINT = re.compile(
+    r"(marketing agency|digital agency|pr agency|creative agency|seo agency|"
+    r"social media agency|branding agency|content agency)", re.I)
+
+
+session = requests.Session()
+session.headers["User-Agent"] = UA
+
+
+def get(url, **kw):
+    """GET a URL; returns the response on 200, else None. http:// links are
+    tried as https:// first (most sites support it, some networks block http)."""
+    tries = [url]
+    if url.startswith("http://"):
+        tries.insert(0, "https://" + url[7:])
+    for attempt in range(2):
+        for u in tries:
+            try:
+                r = session.get(u, timeout=TIMEOUT, allow_redirects=True, **kw)
+                if r.status_code == 200:
+                    return r
+                if r.status_code in (403, 404, 410):
+                    return None  # a real refusal; retrying will not help
+            except requests.RequestException:
+                pass
+        time.sleep(2)
+    return None
+
+
+def domain_of(url_or_email):
+    s = url_or_email.split("@")[-1] if "@" in url_or_email and "//" not in url_or_email else urlparse(url_or_email).netloc
+    s = s.lower().split(":")[0]
+    return s[4:] if s.startswith("www.") else s
+
+
+def is_hosting(url):
+    d = domain_of(url)
+    return any(d == h or d.endswith("." + h) for h in HOSTING_DOMAINS)
+
+
+def norm(s):
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+# ---------------------------------------------------------------- emails
+
+def decode_cfemail(hexstr):
+    try:
+        key = int(hexstr[:2], 16)
+        return "".join(chr(int(hexstr[i:i + 2], 16) ^ key)
+                       for i in range(2, len(hexstr), 2))
+    except ValueError:
+        return ""
+
+
+def extract_emails(text):
+    if not text:
+        return set()
+    t = re.sub(r"\s*[\[(]\s*at\s*[\])]\s*", "@", text, flags=re.I)
+    t = re.sub(r"\s*[\[(]\s*dot\s*[\])]\s*", ".", t, flags=re.I)
+    found = set()
+    for e in EMAIL_RE.findall(t):
+        e = e.strip(".").lower()
+        if not JUNK_EMAIL.search(e):
+            found.add(e)
+    return found
+
+
+def emails_from_html(html_text):
+    soup = BeautifulSoup(html_text, "lxml")
+    found = set()
+    for a in soup.select("a[href^=mailto]"):
+        found |= extract_emails(a["href"][7:].split("?")[0])
+    for el in soup.select("[data-cfemail]"):
+        found |= extract_emails(decode_cfemail(el["data-cfemail"]))
+    for a in soup.select("a[href*='/cdn-cgi/l/email-protection#']"):
+        found |= extract_emails(decode_cfemail(a["href"].split("#")[-1]))
+    found |= extract_emails(soup.get_text(" "))
+    return found, soup
+
+
+# ---------------------------------------------------------------- feed
+
+def find_feed(show):
+    r = get("https://itunes.apple.com/search",
+            params={"term": show, "media": "podcast", "entity": "podcast",
+                    "country": "gb", "limit": 10})
+    if not r:
+        return None
+    target = norm(show)
+    best, best_score = None, 0
+    for res in r.json().get("results", []):
+        name = norm(res.get("collectionName"))
+        if not res.get("feedUrl") or any(
+                b in domain_of(res["feedUrl"]) for b in BAD_FEED_DOMAINS):
+            continue
+        if name == target:
+            score = 3
+        elif target in name or name in target:
+            score = 2
+        else:
+            overlap = len(set(re.findall(r"\w+", show.lower())) &
+                          set(re.findall(r"\w+", res["collectionName"].lower())))
+            score = 1 if overlap >= 2 else 0
+        if score > best_score:
+            best, best_score = res, score
+    if not best:
+        return None
+    return {"feed": best["feedUrl"], "apple": best.get("collectionViewUrl"),
+            "apple_name": best.get("collectionName"),
+            "apple_artist": best.get("artistName"), "match": best_score}
+
+
+def guess_feed_from_url(url):
+    if not url:
+        return None
+    m = re.search(r"buzzsprout\.com/(\d+)", url)
+    if m:
+        return f"https://feeds.buzzsprout.com/{m.group(1)}.rss"
+    if re.search(r"\.(rss|xml)$|/feed/?$|/rss/?$", url):
+        return url
+    return None
+
+
+def parse_feed(url):
+    r = get(url)
+    if not r:
+        return None
+    try:
+        root = etree.fromstring(r.content, etree.XMLParser(recover=True))
+    except (etree.XMLSyntaxError, ValueError):
+        return None
+    if root is None:
+        return None
+    ch = root.find("channel")
+    if ch is None:
+        return None
+    ns = {"itunes": ITUNES_NS, "content": CONTENT_NS}
+    txt = lambda el, path: (el.findtext(path, namespaces=ns) or "").strip()
+    items = []
+    for it in ch.findall("item")[:200]:
+        try:
+            when = parsedate_to_datetime(txt(it, "pubDate"))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            when = None
+        body = " ".join(filter(None, [txt(it, "description"),
+                                      txt(it, "content:encoded"),
+                                      txt(it, "itunes:summary")]))
+        items.append({"title": txt(it, "title"), "date": when, "body": body})
+    dated = sorted([i for i in items if i["date"]], key=lambda i: i["date"],
+                   reverse=True)
+    recent = dated[:5] if dated else items[:5]
+    notes = " ".join([txt(ch, "description"), txt(ch, "itunes:summary")] +
+                     [BeautifulSoup(i["body"], "lxml").get_text(" ")
+                      for i in recent])
+    return {
+        "title": txt(ch, "title"),
+        "link": txt(ch, "link"),
+        "author": txt(ch, "itunes:author"),
+        "owner_name": txt(ch, "itunes:owner/itunes:name"),
+        "owner_email": txt(ch, "itunes:owner/itunes:email").lower(),
+        "latest_title": recent[0]["title"] if recent else "",
+        "latest_date": recent[0]["date"] if recent and recent[0]["date"] else None,
+        "episode_count": len(items),
+        "notes": notes,
+    }
+
+
+# ---------------------------------------------------------------- website
+
+def crawl_site(url, max_pages=8, extra=()):
+    out = {"emails": {}, "co_numbers": set(), "co_names": set(),
+           "pages": [], "blocked": False, "text": ""}
+    home = get(url)
+    if not home:
+        out["blocked"] = True
+        return out
+    base = home.url
+    site = domain_of(base)
+    queue, seen = [base], set()
+    candidates = [u for u in extra if domain_of(u) == site]
+    for path in ("/contact", "/contact-us", "/privacy-policy", "/privacy",
+                 "/about"):
+        candidates.append(urljoin(base, path))
+    first = True
+    while queue and len(seen) < max_pages:
+        u = queue.pop(0)
+        if u in seen:
+            continue
+        seen.add(u)
+        r = home if first else get(u)
+        first = False
+        if not r or "html" not in r.headers.get("content-type", "html"):
+            continue
+        found, soup = emails_from_html(r.text)
+        for e in found:
+            out["emails"].setdefault(e, u)
+        text = soup.get_text(" ")
+        out["text"] += " " + text[:20000]
+        out["co_numbers"] |= {n.upper() for n in CO_NUM_RE.findall(text)}
+        out["co_names"] |= {re.sub(r"\s+", " ", n).strip()
+                            for n in CO_NAME_RE.findall(text)}
+        out["pages"].append(u)
+        if u == base or u == home.url:
+            for a in soup.select("a[href]"):
+                href = urljoin(base, a["href"].split("#")[0])
+                if domain_of(href) == site and (
+                        PAGE_HINT.search(href) or PAGE_HINT.search(a.get_text())):
+                    if href not in queue and href not in seen:
+                        queue.append(href)
+            queue.extend(c for c in candidates if c not in queue)
+    return out
+
+
+# ---------------------------------------------------------------- companies house
+
+def ch_get(path, **params):
+    auth = None
+    key = os.environ.get("COMPANIES_HOUSE_API_KEY")
+    if key and key != "proxy-injected":
+        auth = (key, "")
+    try:
+        r = requests.get(CH_API + path, params=params, auth=auth, timeout=TIMEOUT)
+        if r.status_code == 200:
+            return r.json()
+    except requests.RequestException:
+        pass
+    return None
+
+
+def ch_profile(number):
+    number = number.upper()
+    if number.isdigit():
+        number = number.zfill(8)
+    p = ch_get(f"/company/{number}")
+    if not p:
+        return None
+    officers = ch_get(f"/company/{number}/officers", items_per_page=50) or {}
+    return {
+        "number": p.get("company_number"),
+        "name": p.get("company_name"),
+        "status": p.get("company_status"),
+        "type": p.get("type"),
+        "officers": [o.get("name", "") for o in officers.get("items", [])
+                     if not o.get("resigned_on")],
+    }
+
+
+def ch_search_exact(name):
+    res = ch_get("/search/companies", q=name, items_per_page=5) or {}
+    target = norm(re.sub(r"\b(limited|ltd|llp|plc)\b\.?", "", name, flags=re.I))
+    for item in res.get("items", []):
+        title = norm(re.sub(r"\b(limited|ltd|llp|plc)\b\.?", "",
+                            item.get("title", ""), flags=re.I))
+        if title and title == target:
+            return item.get("company_number")
+    return None
+
+
+def match_company(site, hint_names):
+    """Return (profile, how) using numbers on the site, names on the site,
+    then the site's domain name as a last guess."""
+    for num in sorted(site["co_numbers"]):
+        prof = ch_profile(num)
+        if prof:
+            return prof, f"number {num} on website"
+    # Page text often runs into the name ("Follow us Acme Ltd"), so try the
+    # name's last 6..2 words, longest first. Keep an inactive match only as
+    # a fallback in case an active one turns up.
+    tried, fallback = set(), None
+    for raw in sorted(site["co_names"], key=len):
+        words = raw.split()
+        for n in range(min(len(words), 6), 1, -1):
+            name = " ".join(words[-n:])
+            if name.lower() in tried or len(tried) > 30:
+                continue
+            tried.add(name.lower())
+            num = ch_search_exact(name)
+            if not num:
+                continue
+            prof = ch_profile(num)
+            if prof and prof["status"] == "active":
+                return prof, f"name '{name}' on website"
+            fallback = fallback or (prof, f"name '{name}' on website")
+            break  # a longer name matched; shorter endings are less specific
+    if fallback:
+        return fallback
+    for name in hint_names:
+        if not name:
+            continue
+        num = ch_search_exact(name)
+        if num:
+            return ch_profile(num), f"name match on '{name}' (unconfirmed)"
+    return None, ""
+
+
+# ---------------------------------------------------------------- mail checks
+
+def has_mx(domain, cache={}):
+    if domain not in cache:
+        r = get("https://dns.google/resolve", params={"name": domain, "type": "MX"})
+        cache[domain] = bool(r and r.json().get("Answer"))
+    return cache[domain]
+
+
+def rank_emails(cands, company_domains):
+    ranked = []
+    for email, info in cands.items():
+        local, dom = email.split("@", 1)
+        score = {"rss_owner": 3, "website": 2, "episode_notes": 2}.get(info["source"], 1)
+        if dom in company_domains:
+            score += 2
+        is_role = any(local == p or local.startswith(p + ".") for p in ROLE_PREFIX)
+        if not is_role:
+            score += 1
+        if dom in FREEMAIL:
+            score -= 2
+        if info["source"] == "episode_notes" and dom not in company_domains:
+            continue  # usually a guest's or sponsor's address, not the show's
+        mx = has_mx(dom)
+        if not mx:
+            continue  # domain cannot receive mail (often a scraping typo)
+        ranked.append({"email": email, "source": info["source"],
+                       "where": info["where"], "kind": "generic" if is_role else "named",
+                       "freemail": dom in FREEMAIL, "mx": mx, "score": score})
+    return sorted(ranked, key=lambda x: -x["score"])
+
+
+# ---------------------------------------------------------------- verdicts
+
+CORPORATE_TYPES = {"ltd", "plc", "llp", "private-limited-guarant-nsc",
+                   "private-limited-guarant-nsc-limited-exemption",
+                   "private-unlimited", "private-limited-shares-section-30-exemption",
+                   "scottish-partnership", "royal-charter"}
+
+
+def pecr_verdict(prof, how):
+    if not prof:
+        return "HOLD: no company found (may be sole trader, needs consent)"
+    if prof["status"] != "active":
+        return f"SKIP: company {prof['status']}"
+    if prof["type"] not in CORPORATE_TYPES:
+        return f"CHECK: company type {prof['type']}"
+    if "unconfirmed" in how:
+        return "CHECK: company matched by name only, confirm it runs the show"
+    return "OK: active corporate subscriber"
+
+
+def host_is_officer(host_names, officers):
+    for h in host_names:
+        parts = [p for p in re.findall(r"[A-Za-z]+", h or "") if len(p) > 2]
+        if len(parts) < 2:
+            continue
+        sur = parts[-1].upper()
+        for o in officers:
+            if o.upper().startswith(sur + ",") and parts[0].upper() in o.upper():
+                return o
+    return None
+
+
+# ---------------------------------------------------------------- main
+
+def process(row):
+    show = row["show"].strip()
+    given_url = (row.get("url") or "").strip()
+    out = {"show": show, "input_url": given_url, "issues": []}
+
+    feed_url = guess_feed_from_url(given_url)
+    apple = find_feed(show)
+    if apple and (not feed_url or apple["match"] >= 2):
+        feed_url = feed_url or apple["feed"]
+        out["apple"] = apple.get("apple")
+    feed = parse_feed(feed_url) if feed_url else None
+    if apple and feed is None and apple["feed"] != feed_url:
+        feed = parse_feed(apple["feed"])
+    out["feed"] = feed_url
+    if not feed:
+        out["issues"].append("feed not found")
+        feed = {"title": "", "link": "", "author": "", "owner_name": "",
+                "owner_email": "", "latest_title": "", "latest_date": None,
+                "episode_count": 0, "notes": ""}
+
+    # activity
+    if feed["latest_date"]:
+        days = (datetime.now(timezone.utc) - feed["latest_date"]).days
+        out["latest_episode"] = feed["latest_date"].date().isoformat()
+        out["days_since"] = days
+        out["active"] = days <= ACTIVE_DAYS
+    else:
+        out["active"] = None
+    out["latest_title"] = feed["latest_title"]
+    out["host"] = row.get("host") or feed["owner_name"] or feed["author"]
+
+    # candidate emails
+    cands = {}
+    if feed["owner_email"] and not JUNK_EMAIL.search(feed["owner_email"]):
+        cands[feed["owner_email"]] = {"source": "rss_owner", "where": feed_url}
+    for e in extract_emails(feed["notes"]):
+        cands.setdefault(e, {"source": "episode_notes", "where": feed_url})
+
+    # websites to crawl: the show's link, the given URL, the owner's domain
+    sites = []
+    for u in (feed["link"], given_url):
+        if u and u.startswith("http") and not is_hosting(u):
+            sites.append(u)
+    od = domain_of(feed["owner_email"]) if feed["owner_email"] else ""
+    if od and od not in FREEMAIL and not any(od.endswith(h) for h in HOSTING_DOMAINS):
+        sites.append(f"https://{od}")
+    merged = {"emails": {}, "co_numbers": set(), "co_names": set(),
+              "pages": [], "text": ""}
+    by_domain = {}
+    for s in sites:
+        by_domain.setdefault(domain_of(s), []).append(s)
+    seen_dom = set(by_domain)
+    for d, urls in by_domain.items():
+        crawl = crawl_site(urls[0], extra=urls[1:])
+        if crawl["blocked"]:
+            out["issues"].append(f"site blocked or down: {d}")
+        for e, where in crawl["emails"].items():
+            cands.setdefault(e, {"source": "website", "where": where})
+        for k in ("co_numbers", "co_names"):
+            merged[k] |= crawl[k]
+        merged["pages"] += crawl["pages"]
+        merged["text"] += crawl["text"]
+    out["websites"] = sorted(seen_dom)
+
+    # company
+    prof, how = match_company(merged, [d.split(".")[0] for d in seen_dom])
+    out["company"] = prof
+    out["company_match"] = how
+    if prof:
+        out["host_is_director"] = host_is_officer(
+            [out["host"], feed["owner_name"], feed["author"]], prof["officers"])
+        if out["host_is_director"] and "unconfirmed" in how:
+            how = how.replace("(unconfirmed)", "(host is a director)")
+            out["company_match"] = how
+    out["pecr"] = pecr_verdict(prof, how)
+
+    # emails
+    if feed["owner_email"] and not has_mx(domain_of(feed["owner_email"])):
+        out["issues"].append(
+            f"feed email {feed['owner_email']} cannot receive mail (domain has no mail server)")
+    ranked = rank_emails(cands, seen_dom | ({od} if od else set()))
+    out["emails"] = ranked
+    out["best_email"] = ranked[0]["email"] if ranked and ranked[0]["score"] > 0 else None
+
+    # hints for the human / Claude review
+    blob = feed["notes"] + " " + merged["text"]
+    out["producer_hints"] = sorted({m.group(0).strip()[:120]
+                                    for m in PRODUCER_HINT.finditer(feed["notes"])})[:3]
+    out["agency_hints"] = sorted({m.group(0).lower()
+                                  for m in AGENCY_HINT.finditer(blob)})
+
+    # one-line status
+    if out["active"] is False:
+        out["status"] = "Skip: inactive"
+    elif not out["best_email"]:
+        out["status"] = "No email found"
+    elif out["pecr"].startswith("OK"):
+        out["status"] = "Ready to review"
+    else:
+        out["status"] = "Check company"
+    return out
+
+
+def to_row(r):
+    co = r.get("company") or {}
+    return {
+        "show": r["show"],
+        "status": r["status"],
+        "best_email": r.get("best_email") or "",
+        "email_source": r["emails"][0]["source"] if r.get("best_email") else "",
+        "other_emails": "; ".join(e["email"] for e in r["emails"][1:4]),
+        "latest_episode": r.get("latest_episode", ""),
+        "days_since": r.get("days_since", ""),
+        "latest_title": r.get("latest_title", ""),
+        "host": r.get("host", ""),
+        "company": f"{co.get('name')}, {co.get('number')}, {co.get('status')}" if co else "",
+        "company_match": r.get("company_match", ""),
+        "host_is_director": r.get("host_is_director") or "",
+        "pecr": r["pecr"],
+        "agency_hints": "; ".join(r["agency_hints"]),
+        "producer_hints": "; ".join(r["producer_hints"]),
+        "issues": "; ".join(r["issues"]),
+        "feed": r.get("feed") or "",
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("input")
+    ap.add_argument("-o", "--out", default="results")
+    ap.add_argument("-j", "--jobs", type=int, default=6)
+    a = ap.parse_args()
+    with open(a.input, newline="", encoding="utf-8") as f:
+        rows = [r for r in csv.DictReader(f) if r.get("show")]
+
+    def safe(row):
+        try:
+            return process(row)
+        except Exception as e:  # keep the batch going
+            return {"show": row["show"], "status": "Error", "issues": [repr(e)],
+                    "emails": [], "pecr": "", "agency_hints": [], "producer_hints": []}
+
+    with ThreadPoolExecutor(a.jobs) as pool:
+        results = list(pool.map(safe, rows))
+
+    with open(a.out + ".json", "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=2, default=str)
+    table = [to_row(r) for r in results]
+    with open(a.out + ".csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(table[0].keys()))
+        w.writeheader()
+        w.writerows(table)
+    for t in table:
+        print(f"{t['status']:<16} {t['show'][:40]:<40} {t['best_email'] or '-':<40} {t['pecr'][:45]}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
