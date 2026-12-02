@@ -123,7 +123,10 @@ def looks_like_name(text):
            "open", "house", "houses", "news", "events", "guide", "buyers", "sellers", "of",
            "toll", "free", "included", "call", "today", "now", "email", "phone", "fax",
            "click", "here", "learn", "get", "started", "welcome", "hours", "location",
-           "directions", "map", "follow", "connect", "with", "and", "or", "to", "by", "at"}
+           "directions", "map", "follow", "connect", "with", "and", "or", "to", "by", "at",
+           "main", "content", "skip", "navigation", "menu", "header", "footer", "plantation",
+           "village", "lake", "lakes", "park", "beach", "county", "city", "downtown", "north",
+           "south", "east", "west", "island", "springs", "estates", "ranch", "point", "harbor"}
     return all(w[0].isupper() for w in words if w[0].isalpha()) and \
         not any(w.lower().strip(".,") in bad for w in words)
 
@@ -309,6 +312,8 @@ PLATFORMS = [  # (label, fingerprints in page HTML) — most specific first
     ("Showcase IDX", ("showcaseidx",)),
     ("IDX Broker", ("idxbroker",)),
     ("iHomefinder", ("ihomefinder",)),
+    ("IXACT Contact", ("ixactcontact",)),
+    ("Brivity", ("brivity",)),
     ("Wix", ("wixstatic.com", "wix.com", "_wixcss")),
     ("Squarespace", ("squarespace",)),
     ("GoDaddy builder", ("godaddy", "img1.wsimg.com")),
@@ -338,7 +343,12 @@ VENDOR_HOMES = {"luxurypresence.com", "realgeeks.com", "agentimage.com", "places
                 "ylopo.com", "idxbroker.com", "showcaseidx.com", "ihomefinder.com", "wix.com",
                 "squarespace.com", "godaddy.com", "weebly.com", "wordpress.com", "wpengine.com",
                 "side.com", "moxiworks.com", "propertybase.com", "realtyna.com", "diverse-solutions.com",
-                "agentfire.com", "easyagentpro.com", "inside.re", "kunversion.com"}
+                "agentfire.com", "easyagentpro.com", "inside.re", "kunversion.com",
+                "brivity.com", "ixactcontact.com", "realestatewebmasters.com", "agentimage.net",
+                "homesearch.com", "virtualtourcafe.com", "zoom.us", "docusign.com", "paypal.com"}
+# Messaging and maps links are contact routes, not websites.
+NOT_SITES = ("wa.me", "whatsapp.com", "t.me", "telegram.me", "m.me", "messenger.com", "maps.app.goo.gl",
+             "maps.google", "goo.gl", "bit.ly", "g.page", "waze.com", "apple.co", "sms:", "tel:")
 SOCIAL = {"facebook": "facebook.com", "instagram": "instagram.com", "linkedin": "linkedin.com",
           "youtube": "youtube.com", "tiktok": "tiktok.com", "x": "x.com/"}
 IDX_RE = re.compile(r"idxbroker|showcaseidx|ihomefinder|diverse-solutions|dsidxpress|realtyna|"
@@ -409,6 +419,7 @@ def check_site(url):
 
 # ------------------------------------------------------------------ brokerage crawl
 
+PROFILE_QUERY = re.compile(r"[?&](aios_agent|agent|agentid|agent_id|member|realtor|profile)=[^&#]+", re.I)
 PROFILE_HINT = re.compile(r"/(agents?|team|our-team|roster|realtors?|members?|staff|people|"
                           r"associates|meet-the-team|profile|bio)s?/[^/?#]+", re.I)
 
@@ -448,9 +459,9 @@ def crawl_brokerage(url, use_render=True):
     issues = []
     html = page_html(url, use_render)
     if not html:
-        return {}, [f"roster page refused or down: {url}"]
+        return {}, [f"roster page refused or down: {url}"], ""
     if is_parked(html):
-        return {}, [f"parked domain, not the brokerage's site: {url}"]
+        return {}, [f"parked domain, not the brokerage's site: {url}"], ""
     base_dom = domain_of(url)
     soup = BeautifulSoup(html, "lxml")
     agents = {}
@@ -472,17 +483,23 @@ def crawl_brokerage(url, use_render=True):
         for e in extract_emails(decode_cfemail(el["data-cfemail"])):
             add(e, name=card_name(el), emails={e})
 
-    # 2. profile links
+    # 2. profile links (and the name shown on each link, as a fallback)
     profiles = []
+    link_names = {}
     for a in soup.find_all("a", href=True):
         href = urljoin(url, a["href"].split("#")[0])
+        if not PROFILE_QUERY.search(href):
+            href = href.split("?")[0] if PROFILE_HINT.search(urlparse(href).path) else href
         if domain_of(href) != base_dom or href.rstrip("/") == url.rstrip("/"):
             continue
         text = a.get_text(" ", strip=True)
-        if PROFILE_HINT.search(urlparse(href).path) or looks_like_name(text):
+        if looks_like_name(text):
+            link_names.setdefault(href, text)
+        if PROFILE_HINT.search(urlparse(href).path) or PROFILE_QUERY.search(href) or looks_like_name(text):
             if href not in profiles:
                 profiles.append(href)
-    profiles = [p for p in profiles if PROFILE_HINT.search(urlparse(p).path)] or profiles
+    profiles = [p for p in profiles
+                if PROFILE_HINT.search(urlparse(p).path) or PROFILE_QUERY.search(p)] or profiles
     if len(profiles) > MAX_PROFILES:
         issues.append(f"{len(profiles)} profile links, only the first {MAX_PROFILES} followed")
 
@@ -493,7 +510,11 @@ def crawl_brokerage(url, use_render=True):
             continue
         ps = BeautifulSoup(r.text, "lxml")
         h = ps.find(["h1", "h2"])
+        if link_names.get(p) and PROFILE_QUERY.search(p):
+            h = None  # query-style profiles share the homepage's heading
         name = h.get_text(" ", strip=True) if h and looks_like_name(h.get_text(" ", strip=True)) else ""
+        if not name and link_names.get(p):
+            name = link_names[p]  # the page heading is the site's, not the agent's
         if not name:
             title = (ps.title.string or "") if ps.title else ""
             cand = re.split(r"[|\-–—:]", title)[0].strip()
@@ -512,7 +533,7 @@ def crawl_brokerage(url, use_render=True):
             for k, dom in SOCIAL.items():
                 if dom in href.lower():
                     social.add(k)
-            if d in VENDOR_HOMES:
+            if d in VENDOR_HOMES or any(x in href.lower() for x in NOT_SITES):
                 continue
             if not any(x in d for x in PORTALS) and not re.search(r"\.(pdf|jpg|png)$", href, re.I):
                 sites.add(f"https://{d}")
@@ -534,9 +555,23 @@ def crawl_brokerage(url, use_render=True):
             del agents[k]
         else:
             by_name[n] = k
+    counts = {}
+    for a_ in agents.values():
+        for e in a_["emails"]:
+            counts[e] = counts.get(e, 0) + 1
+    shared = {e for e, n in counts.items() if n >= 3}
+    for a_ in agents.values():
+        first, last = norm_name(a_["name"])
+        for e in list(a_["emails"] & shared):
+            local = e.split("@")[0]
+            if not ((last and len(last) > 2 and last in local) or (first and len(first) > 2 and first in local)):
+                a_["emails"].discard(e)
+    if shared:
+        issues.append("site-wide address(es) on most profiles kept only for the agent they name: "
+                      + ", ".join(sorted(shared)))
     if not agents:
         issues.append("no agents found on the roster page (may need a different page URL)")
-    return agents, issues
+    return agents, issues, soup.get_text(" ").lower()
 
 
 # ------------------------------------------------------------------ scoring
@@ -837,7 +872,28 @@ def main():
     elif a.cmd == "crawl":
         roster = roster_for(a.state, a.broker) if a.broker else []
         idx = {norm_name(x["name"]): x for x in roster}
-        agents, issues = crawl_brokerage(a.url, not a.no_render)
+        agents, issues, page_text = crawl_brokerage(a.url, not a.no_render)
+        # Does this site belong to the brokerage? Look for its name or its agents' surnames.
+        if roster or a.brokerage_name:
+            stop = {"realty", "real", "estate", "group", "inc", "llc", "properties", "homes", "the",
+                    "and", "of", "corp", "company", "co", "pa", "international", "services", "brokers"}
+            name_words = [w for w in re.findall(r"[a-z]{3,}", (a.brokerage_name or roster[0]["brokerage"]).lower())
+                          if w not in stop]
+            surnames = {norm_name(x["name"])[1] for x in roster} - {""}
+            surname_hits = sum(1 for sname in surnames if len(sname) > 2 and
+                               re.search(r"\b" + re.escape(sname) + r"\b", page_text))
+            found_names = {norm_name(ag["name"])[1] for ag in agents.values()}
+            listed_hits = len(found_names & surnames)
+            named = [ag for ag in agents.values() if looks_like_name(ag["name"])]
+            if len(surnames) >= 3 and len(named) >= 3:
+                hits = listed_hits  # agents on the site vs agents licensed with this brokerage
+            elif len(surnames) >= 3:
+                hits = 1 if surname_hits >= 2 else 0
+            else:
+                hits = sum(1 for w in name_words if w in page_text) + surname_hits
+            if page_text and hits == 0:
+                issues.append("WARNING: this site shows neither the brokerage's name nor any of its "
+                              "licensed agents' surnames; it may belong to a different firm")
         if not any(looks_like_name(ag["name"]) for ag in agents.values()) and \
                 0 < len(roster) <= 5 and not any("parked" in i or "refused" in i for i in issues):
             # Small firm (up to 5 licensees): no roster page; the firm's own site is theirs,
@@ -863,6 +919,9 @@ def main():
         for row in rows:
             row["Brokerage"] = a.brokerage_name or (roster[0]["brokerage"] if roster else "")
             row["State"] = a.state.upper() if a.state != "other" else ""
+        if a.state in ("fl", "tx"):
+            rows = [r_ for r_ in rows if not (r_["License match"] == "not found in license data"
+                                              and r_["Source"] in ("", a.url))]
         rows.sort(key=lambda x: (x["Status"] != "Ready after checks", -x["Marketing fit count"],
                                  -x["Signal count"]))
         found = {norm_name(r_["Agent"]) for r_ in rows}

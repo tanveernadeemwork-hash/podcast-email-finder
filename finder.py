@@ -134,7 +134,10 @@ def extract_emails(text):
     if not text:
         return set()
     t = re.sub(r"\s*[\[(]\s*at\s*[\])]\s*", "@", text, flags=re.I)
-    t = re.sub(r"\s*[\[(]\s*dot\s*[\])]\s*", ".", t, flags=re.I)
+    t = re.sub(r"\s*[\[({]\s*(?:dot|dotted|period)\s*[\]})]\s*", ".", t, flags=re.I)
+    # plain-word form: "jane at acme dot com"
+    t = re.sub(r"\b([A-Za-z0-9._%+-]+)\s+at\s+([A-Za-z0-9-]+(?:\s+dot\s+[A-Za-z0-9-]+)*)\s+dot\s+([a-z]{2,})\b",
+               lambda m: f"{m.group(1)}@{re.sub(r'\\s+dot\\s+', '.', m.group(2))}.{m.group(3)}", t)
     found = set()
     for e in EMAIL_RE.findall(t):
         e = e.strip(".").lower()
