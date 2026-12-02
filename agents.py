@@ -126,7 +126,13 @@ def looks_like_name(text):
            "directions", "map", "follow", "connect", "with", "and", "or", "to", "by", "at",
            "main", "content", "skip", "navigation", "menu", "header", "footer", "plantation",
            "village", "lake", "lakes", "park", "beach", "county", "city", "downtown", "north",
-           "south", "east", "west", "island", "springs", "estates", "ranch", "point", "harbor"}
+           "south", "east", "west", "island", "springs", "estates", "ranch", "point", "harbor",
+           "photo", "photos", "gallery", "tips", "explore", "buying", "selling", "home", "video",
+           "videos", "testimonial", "story", "stories", "area", "areas", "neighborhood",
+           "neighborhoods", "schools", "school", "living", "relocating", "moving", "featured",
+           "properties", "listing", "listings", "recent", "sales", "find", "search", "value",
+           "free", "report", "contact", "info", "information", "resources", "links", "partners",
+           "lender", "lenders", "vendors", "careers", "join", "team", "agents", "staff", "office"}
     return all(w[0].isupper() for w in words if w[0].isalpha()) and \
         not any(w.lower().strip(".,") in bad for w in words)
 
@@ -916,7 +922,10 @@ def main():
                                re.search(r"\b" + re.escape(sname) + r"\b", page_text))
             found_names = {norm_name(ag["name"])[1] for ag in agents.values()}
             listed_hits = len(found_names & surnames)
-            named = [ag for ag in agents.values() if looks_like_name(ag["name"])]
+            # only count people the crawl really found as agents (with an email or a profile page)
+            named = [ag for ag in agents.values() if looks_like_name(ag["name"]) and
+                     (ag["emails"] or PROFILE_HINT.search(urlparse(ag.get("profile") or "").path or "")
+                      or PROFILE_QUERY.search(ag.get("profile") or ""))]
             name_hits = sum(1 for w in name_words if w in page_text)
             if len(surnames) >= 3 and len(named) >= 3:
                 hits = listed_hits  # agents on the site vs agents licensed with this brokerage
