@@ -345,7 +345,8 @@ VENDOR_HOMES = {"luxurypresence.com", "realgeeks.com", "agentimage.com", "places
                 "side.com", "moxiworks.com", "propertybase.com", "realtyna.com", "diverse-solutions.com",
                 "agentfire.com", "easyagentpro.com", "inside.re", "kunversion.com",
                 "brivity.com", "ixactcontact.com", "realestatewebmasters.com", "agentimage.net",
-                "homesearch.com", "virtualtourcafe.com", "zoom.us", "docusign.com", "paypal.com"}
+                "homesearch.com", "virtualtourcafe.com", "zoom.us", "docusign.com", "paypal.com",
+                "profileyourcity.com", "realtor.com", "homes.com"}
 # Messaging and maps links are contact routes, not websites.
 NOT_SITES = ("wa.me", "whatsapp.com", "t.me", "telegram.me", "m.me", "messenger.com", "maps.app.goo.gl",
              "maps.google", "goo.gl", "bit.ly", "g.page", "waze.com", "apple.co", "sms:", "tel:")
@@ -371,15 +372,19 @@ def check_site(url):
            "lead_forms": 0, "copyright_year": None, "social": [], "emails": [],
            "https": url.startswith("https://")}
     r = fetch(url)
-    if not r:
-        return out
-    if is_parked(r.text):
+    if r:
+        html, final_url = r.text, r.url
+    else:
+        html, final_url = render(url), url  # some sites refuse plain requests but load in a browser
+        if not html or len(html) < 500:
+            return out
+        out["rendered"] = True
+    if is_parked(html):
         out["parked"] = True
         return out
     out["reachable"] = True
-    out["url"] = r.url
-    out["https"] = r.url.startswith("https://")
-    html = r.text
+    out["url"] = final_url
+    out["https"] = final_url.startswith("https://")
     low = html.lower()
     out["platform"] = detect_platform(low)
     soup = BeautifulSoup(html, "lxml")
@@ -391,7 +396,7 @@ def check_site(url):
                             re.search(r"email|phone", str(f)[:3000], re.I))
     if out["lead_forms"] == 0 and not out.get("rendered"):
         # many agent sites build their forms with JavaScript; look again after it runs
-        rendered = render(r.url)
+        rendered = render(final_url)
         if rendered:
             out["rendered"] = True
             soup = BeautifulSoup(rendered, "lxml")
@@ -425,7 +430,15 @@ PROFILE_HINT = re.compile(r"/(agents?|team|our-team|roster|realtors?|members?|st
 
 
 PARKED_RE = re.compile(r'location\.href\s*=\s*"/lander"|domainparking|sedoparking|'
-                       r"parkingcrew|this domain (is|may be) for sale|buy this domain", re.I)
+                       r"parkingcrew|this domain (is|may be) for sale|buy this domain|afternic|"
+                       r"hugedomains|dan\.com/|domain (name )?is for sale|forsale\.godaddy|"
+                       r"godaddy\.com/domainsearch|is for sale[^<]{0,40}</title>|"
+                       r"this (web )?page is parked|domain has expired", re.I)
+
+
+def is_denied(html):
+    head = (html or "")[:3000].lower()
+    return "access denied" in head and len(html) < 20000
 
 
 def is_parked(html):
@@ -454,7 +467,7 @@ def card_name(el):
     return ""
 
 
-def crawl_brokerage(url, use_render=True):
+def crawl_brokerage(url, use_render=True, roster_keys=None):
     """Return (agents dict keyed by profile or email, issues list)."""
     issues = []
     html = page_html(url, use_render)
@@ -462,6 +475,8 @@ def crawl_brokerage(url, use_render=True):
         return {}, [f"roster page refused or down: {url}"], ""
     if is_parked(html):
         return {}, [f"parked domain, not the brokerage's site: {url}"], ""
+    if is_denied(html):
+        return {}, [f"roster page refused or down (access denied, often a parked GoDaddy page): {url}"], ""
     base_dom = domain_of(url)
     soup = BeautifulSoup(html, "lxml")
     agents = {}
@@ -478,10 +493,10 @@ def crawl_brokerage(url, use_render=True):
     # 1. emails on the roster page with the name on the same card
     for a in soup.select("a[href^=mailto]"):
         for e in extract_emails(a["href"][7:].split("?")[0]):
-            add(e, name=card_name(a), emails={e})
+            add(e, name=card_name(a), emails={e}, profile=url)
     for el in soup.select("[data-cfemail]"):
         for e in extract_emails(decode_cfemail(el["data-cfemail"])):
-            add(e, name=card_name(el), emails={e})
+            add(e, name=card_name(el), emails={e}, profile=url)
 
     # 2. profile links (and the name shown on each link, as a fallback)
     profiles = []
@@ -493,6 +508,8 @@ def crawl_brokerage(url, use_render=True):
         if domain_of(href) != base_dom or href.rstrip("/") == url.rstrip("/"):
             continue
         text = a.get_text(" ", strip=True)
+        if base_dom.endswith("har.com") and "/agent_" not in urlparse(href).path:
+            continue  # HAR menu links are not agents
         if looks_like_name(text):
             link_names.setdefault(href, text)
         if PROFILE_HINT.search(urlparse(href).path) or PROFILE_QUERY.search(href) or looks_like_name(text):
@@ -539,6 +556,21 @@ def crawl_brokerage(url, use_render=True):
                 sites.add(f"https://{d}")
         key = p
         add(key, name=name, profile=p, emails=found, sites=sites, social=social)
+
+    # 4. a team page that lists names with no links: keep names that match licensed agents
+    if roster_keys and sum(1 for a_ in agents.values() if looks_like_name(a_["name"])) < 2:
+        for tag in soup.find_all(["h2", "h3", "h4", "h5", "strong", "b", "p", "span", "li"]):
+            t = tag.get_text(" ", strip=True)
+            if looks_like_name(t) and norm_name(t) in roster_keys:
+                add("name:" + t.lower(), name=t, profile=url)
+
+    # an external link on 3+ profiles is the site's footer (a vendor or partner), not an agent's site
+    site_counts = {}
+    for a_ in agents.values():
+        for st in a_["sites"]:
+            site_counts[st] = site_counts.get(st, 0) + 1
+    for a_ in agents.values():
+        a_["sites"] = {st for st in a_["sites"] if site_counts[st] < 3}
 
     # merge mailto-only cards into profiles with the same name
     by_name = {}
@@ -872,7 +904,7 @@ def main():
     elif a.cmd == "crawl":
         roster = roster_for(a.state, a.broker) if a.broker else []
         idx = {norm_name(x["name"]): x for x in roster}
-        agents, issues, page_text = crawl_brokerage(a.url, not a.no_render)
+        agents, issues, page_text = crawl_brokerage(a.url, not a.no_render, set(idx) or None)
         # Does this site belong to the brokerage? Look for its name or its agents' surnames.
         if roster or a.brokerage_name:
             stop = {"realty", "real", "estate", "group", "inc", "llc", "properties", "homes", "the",
@@ -885,12 +917,13 @@ def main():
             found_names = {norm_name(ag["name"])[1] for ag in agents.values()}
             listed_hits = len(found_names & surnames)
             named = [ag for ag in agents.values() if looks_like_name(ag["name"])]
+            name_hits = sum(1 for w in name_words if w in page_text)
             if len(surnames) >= 3 and len(named) >= 3:
                 hits = listed_hits  # agents on the site vs agents licensed with this brokerage
-            elif len(surnames) >= 3:
-                hits = 1 if surname_hits >= 2 else 0
+                # Several agents on the site and none licensed with this brokerage: a different
+                # firm, even when the name matches (two firms can share a name).
             else:
-                hits = sum(1 for w in name_words if w in page_text) + surname_hits
+                hits = name_hits + (1 if surname_hits >= 1 else 0)
             if page_text and hits == 0:
                 issues.append("WARNING: this site shows neither the brokerage's name nor any of its "
                               "licensed agents' surnames; it may belong to a different firm")
