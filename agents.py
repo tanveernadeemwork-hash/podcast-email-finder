@@ -609,25 +609,36 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
     idx = ("Yes" if s0["idx"] else "No") if s0 else ("No" if own_site != "Yes" else "Not checked")
     newsletter = ("Yes" if s0["newsletter"] else "No") if s0 else "No"
     lead_form = ("Yes" if (s0["lead_forms"] or (s0["platform"] in CRM_PLATFORMS)) else "No") if s0 else "No"
-    fit = []
     site_dom = domain_of(s0["url"]) if s0 else ""
+    crm = bool(s0 and s0["platform"] in CRM_PLATFORMS)
+    social_set = set(agent["social"]) | {x for s in live for x in s["social"]}
+    # Marketing offers (our team, top priority)
+    marketing = []
+    if newsletter == "No":
+        marketing.append("Email newsletter")
+    if not crm:
+        marketing.append("Follow-up and nurture emails")
+    if lead_form == "No":
+        marketing.append("Lead capture and lead magnets")
+    if not social_set:
+        marketing.append("Social media")
+    # Website and technical setup (sister company)
+    tech = []
     if own_site in ("No", "Broken"):
-        fit.append("Website build + IDX")
+        tech.append("Website build + IDX")
     else:
         if idx == "No":
-            fit.append("IDX integration")
+            tech.append("IDX integration")
         if s0["platform"] in ("Wix", "Squarespace", "GoDaddy builder", "Weebly") or \
                 (s0["copyright_year"] and s0["copyright_year"] <= THIS_YEAR - 2):
-            fit.append("Website refresh")
-    if newsletter == "No":
-        fit.append("Email newsletter")
-    if not (s0 and s0["platform"] in CRM_PLATFORMS):
-        fit.append("CRM and follow-up")
-    if lead_form == "No" and own_site == "Yes":
-        fit.append("Lead capture forms")
-    social_set = set(agent["social"]) | {x for s in live for x in s["social"]}
-    if not social_set:
-        fit.append("Social media")
+            tech.append("Website refresh")
+    if not crm:
+        tech.append("CRM setup")
+    if best and best.split("@")[1] in FREEMAIL:
+        tech.append("Professional email on own domain")
+    lead_for = ("Both" if marketing and tech else "Marketing" if marketing
+                else "Sister company" if tech else "")
+    fit = marketing + tech  # kept for the website line below
     brokerage_name = agent.get("brokerage", "") or "your brokerage"
     if own_site == "No":
         web_line = f"I noticed your main page online is your profile on {brokerage_name}'s website."
@@ -635,7 +646,7 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
         web_line = f"I noticed {', '.join(sorted(domain_of(x) for x in agent['sites']))} is not loading at the moment."
     elif idx == "No":
         web_line = f"I noticed visitors to {site_dom} cannot search current listings on the site itself."
-    elif "Website refresh" in fit:
+    elif "Website refresh" in tech:
         web_line = f"I noticed {site_dom} is built on {s0['platform'] or 'a site builder'}" + \
             (f" and still shows {s0['copyright_year']}." if s0["copyright_year"] and
              s0["copyright_year"] <= THIS_YEAR - 2 else ".")
@@ -675,7 +686,10 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
         "Selling evidence on site": (f"{s0['listing_prices']} prices, "
                                      f"{s0['sold_mentions']} sold/listed mentions") if s0 else "",
         "License number": (lic or elsewhere)["license"] if (lic or elsewhere) else "",
-        "Service fit": "; ".join(fit),
+        "Marketing fit": "; ".join(marketing),
+        "Marketing fit count": len(marketing),
+        "Website & tech fit": "; ".join(tech),
+        "Lead for": lead_for,
         "Website opening line": web_line,
         "License match": ("yes" if lic else
                           f"licensed with {elsewhere['brokerage'] or 'no current brokerage'}" if elsewhere else
@@ -849,7 +863,8 @@ def main():
         for row in rows:
             row["Brokerage"] = a.brokerage_name or (roster[0]["brokerage"] if roster else "")
             row["State"] = a.state.upper() if a.state != "other" else ""
-        rows.sort(key=lambda x: (x["Status"] != "Ready after checks", -x["Signal count"]))
+        rows.sort(key=lambda x: (x["Status"] != "Ready after checks", -x["Marketing fit count"],
+                                 -x["Signal count"]))
         found = {norm_name(r_["Agent"]) for r_ in rows}
         summary = {"roster_page": a.url, "agents_on_site": len(rows),
                    "with_email": sum(1 for r_ in rows if r_["Email"]),

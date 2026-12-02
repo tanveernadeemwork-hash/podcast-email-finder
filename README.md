@@ -103,10 +103,13 @@ automated visits, so use their search result snippets instead
 Each `crawl` row has: Agent, Status, Email, Years licensed, Website situation, Platform seen,
 Signals, Source, Own website (Yes / No / Broken), Website URL, IDX search on site
 (Yes / No / Not checked), Newsletter sign-up (Yes / No), Lead capture form (Yes / No),
-Social profiles, Selling evidence on site, License number, Service fit and Website opening
-line, plus helper fields (Other emails, Signal count, License match, Dead emails).
+Social profiles, Selling evidence on site, License number, Marketing fit, Website & tech fit,
+Lead for and Website opening line, plus helper fields (Other emails, Signal count, Marketing
+fit count, License match, Dead emails).
 
-Service fit lists the offers that match what was seen, most important first:
-Website build + IDX (no site or broken site), IDX integration (site without listing
-search), Website refresh (DIY builder or out-of-date copyright), Email newsletter,
-CRM and follow-up (no CRM platform), Lead capture forms, Social media.
+Marketing comes first (our team): Marketing fit lists Email newsletter, Follow-up and
+nurture emails, Lead capture and lead magnets, Social media. Website & tech fit lists the
+work for the sister company: Website build + IDX (no site or broken site), IDX integration
+(site without listing search), Website refresh (DIY builder or out-of-date copyright),
+CRM setup, Professional email on own domain. Lead for is Marketing, Sister company or Both.
+Rows are ranked by number of marketing gaps.
