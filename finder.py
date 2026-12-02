@@ -310,10 +310,73 @@ def ch_get(path, **params):
     return None
 
 
+CH_WEB = "https://find-and-update.company-information.service.gov.uk"
+_ch_api_ok = None  # None until the first API call tells us whether a key is available
+
+
+def ch_api_works():
+    global _ch_api_ok
+    if _ch_api_ok is None:
+        auth = None
+        key = os.environ.get("COMPANIES_HOUSE_API_KEY")
+        if key and key != "proxy-injected":
+            auth = (key, "")
+        try:
+            r = requests.get(CH_API + "/company/00000006", auth=auth, timeout=TIMEOUT)
+            _ch_api_ok = r.status_code not in (401, 403)
+        except requests.RequestException:
+            _ch_api_ok = False
+        if not _ch_api_ok:
+            print("Companies House API key not available here: using the public website instead",
+                  file=sys.stderr)
+    return _ch_api_ok
+
+
+WEB_TYPES = {"private limited company": "ltd", "public limited company": "plc",
+             "limited liability partnership": "llp",
+             "private limited by guarantee without share capital": "private-limited-guarant-nsc",
+             "private limited by guarantee without share capital, use of 'limited' exemption":
+                 "private-limited-guarant-nsc-limited-exemption",
+             "private unlimited company": "private-unlimited",
+             "limited partnership": "limited-partnership",
+             "scottish partnership": "scottish-partnership"}
+
+
+def ch_web_profile(number):
+    """Same fields as the API, read from the public Companies House website."""
+    r = get(f"{CH_WEB}/company/{number}")
+    if not r:
+        return None
+    soup = BeautifulSoup(r.text, "lxml")
+    title = soup.title.get_text(strip=True) if soup.title else ""
+    name = title.split(" overview")[0].strip()
+    st = soup.find(id="company-status")
+    ty = soup.find(id="company-type")
+    status = st.get_text(" ", strip=True).lower() if st else ""
+    status = {"active": "active", "dissolved": "dissolved"}.get(status, status.replace(" ", "-"))
+    ctype = ty.get_text(" ", strip=True).lower() if ty else ""
+    officers = []
+    o = get(f"{CH_WEB}/company/{number}/officers")
+    if o:
+        os_ = BeautifulSoup(o.text, "lxml")
+        for i in range(1, 51):
+            n = os_.find(id=f"officer-name-{i}")
+            if not n:
+                break
+            tag = os_.find(id=f"officer-status-tag-{i}")
+            if not tag or tag.get_text(strip=True).lower() == "active":
+                officers.append(n.get_text(" ", strip=True))
+    return {"number": number, "name": name, "status": status,
+            "type": WEB_TYPES.get(ctype, ctype), "officers": list(dict.fromkeys(officers)),
+            "via": "public website"}
+
+
 def ch_profile(number):
     number = number.upper()
     if number.isdigit():
         number = number.zfill(8)
+    if not ch_api_works():
+        return ch_web_profile(number)
     p = ch_get(f"/company/{number}")
     if not p:
         return None
@@ -329,7 +392,18 @@ def ch_profile(number):
 
 
 def ch_search_exact(name):
-    res = ch_get("/search/companies", q=name, items_per_page=5) or {}
+    if not ch_api_works():
+        r = get(f"{CH_WEB}/search/companies", params={"q": name})
+        items = []
+        if r:
+            for li in BeautifulSoup(r.text, "lxml").select("#results li")[:5]:
+                a = li.find("a")
+                if a and "/company/" in a.get("href", ""):
+                    items.append({"title": a.get_text(" ", strip=True),
+                                  "company_number": a["href"].rstrip("/").split("/")[-1]})
+        res = {"items": items}
+    else:
+        res = ch_get("/search/companies", q=name, items_per_page=5) or {}
     target = norm(re.sub(r"\b(limited|ltd|llp|plc)\b\.?", "", name, flags=re.I))
     for item in res.get("items", []):
         title = norm(re.sub(r"\b(limited|ltd|llp|plc)\b\.?", "",

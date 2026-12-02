@@ -39,7 +39,9 @@ Companies House, records any LLC, Inc or similar name seen on the site
 Output: `results.csv` (one row per show) and `results.json` (all evidence).
 
 Companies House key: in a Claude cloud session it is added by the network
-proxy. Anywhere else, set `COMPANIES_HOUSE_API_KEY`.
+proxy. Anywhere else, set `COMPANIES_HOUSE_API_KEY`. With no key available, the
+finder reads the same facts (name, status, type, active officers, search) from the
+public Companies House website instead, and says so once on stderr.
 
 ## Limits
 
