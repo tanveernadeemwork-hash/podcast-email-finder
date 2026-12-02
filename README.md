@@ -49,3 +49,31 @@ proxy. Anywhere else, set `COMPANIES_HOUSE_API_KEY`.
 - A company matched only from the website's domain name is marked `CHECK`, unless
   the host turns out to be a director.
 - This is not legal advice. Confirm the PECR rules with your own adviser.
+
+# Real estate agent finder (`agents.py`)
+
+Used by the "US agent tech setup lead finder" task. It reads public pages only,
+waits between requests to the same site, and reports sites that refuse access.
+
+```bash
+python agents.py brokerages --state fl --county Orange --min 5 --max 80   # brokerages + active agent counts
+python agents.py find --state tx "SPROUT REALTY"                           # license number by name
+python agents.py roster --state fl --broker 1046733                        # licensed agents of one brokerage
+python agents.py crawl https://brokerage.com/our-team --state fl --broker 1046733 -o out
+python agents.py site https://janedoerealtor.com                           # one site's platform and signals
+```
+
+License data (names, brokerage, first license date; no emails):
+- Florida: DBPR public record extracts, downloaded to `data/fl` and refreshed weekly.
+- Texas: TREC license holder data on data.texas.gov (live queries).
+- Other states: crawl without `--state`.
+
+`crawl` reads the roster page, renders it with JavaScript if needed (`render.js`,
+Node Playwright), follows up to 60 agent profiles, and checks each agent's own
+website for its platform (kvCORE/BoldTrail, Lofty, Sierra, Follow Up Boss, Real Geeks,
+Luxury Presence, Wix, Squarespace, WordPress and others), newsletter sign-up, lead forms,
+copyright year and social links. It matches each agent to the license data, including
+agents licensed with a different brokerage. It writes `out.csv` and `out.json`, one row
+per agent with a status, the signals found and a signal count, plus `out_summary.json`
+with licensed agents not found on the site. It flags parked domains, and never counts
+the brokerage's general inbox as an agent's email.

@@ -3,3 +3,4 @@ __pycache__/
 today.*
 results.*
 samples/out_*
+data/
