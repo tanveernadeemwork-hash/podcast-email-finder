@@ -352,7 +352,8 @@ VENDOR_HOMES = {"luxurypresence.com", "realgeeks.com", "agentimage.com", "places
                 "agentfire.com", "easyagentpro.com", "inside.re", "kunversion.com",
                 "brivity.com", "ixactcontact.com", "realestatewebmasters.com", "agentimage.net",
                 "homesearch.com", "virtualtourcafe.com", "zoom.us", "docusign.com", "paypal.com",
-                "profileyourcity.com", "realtor.com", "homes.com"}
+                "profileyourcity.com", "realtor.com", "homes.com", "userway.org", "accessibe.com",
+                "audioeye.com", "termly.io", "cookiebot.com", "recaptcha.net", "gstatic.com"}
 # Messaging and maps links are contact routes, not websites.
 NOT_SITES = ("wa.me", "whatsapp.com", "t.me", "telegram.me", "m.me", "messenger.com", "maps.app.goo.gl",
              "maps.google", "goo.gl", "bit.ly", "g.page", "waze.com", "apple.co", "sms:", "tel:")
@@ -545,23 +546,27 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
         if not name:
             continue
         found, _ = emails_from_html(r.text)
-        sites, social = set(), set()
+        sites, social, social_urls = set(), set(), set()
         for a in ps.find_all("a", href=True):
             href = a["href"].strip()
             if not href.startswith("http"):
                 continue
             d = domain_of(href)
+            if "." not in d or d in ("http", "https", "www"):
+                continue  # malformed link such as "https://http"
             if d == base_dom or d.endswith("." + base_dom):
                 continue
             for k, dom in SOCIAL.items():
                 if dom in href.lower():
                     social.add(k)
+                    social_urls.add((k, href.lower().split("?")[0].rstrip("/")))
             if d in VENDOR_HOMES or any(x in href.lower() for x in NOT_SITES):
                 continue
             if not any(x in d for x in PORTALS) and not re.search(r"\.(pdf|jpg|png)$", href, re.I):
                 sites.add(f"https://{d}")
         key = p
         add(key, name=name, profile=p, emails=found, sites=sites, social=social)
+        agents[key].setdefault("social_urls", set()).update(social_urls)
 
     # 4. a team page that lists names with no links: keep names that match licensed agents
     if roster_keys and sum(1 for a_ in agents.values() if looks_like_name(a_["name"])) < 2:
@@ -577,6 +582,16 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
             site_counts[st] = site_counts.get(st, 0) + 1
     for a_ in agents.values():
         a_["sites"] = {st for st in a_["sites"] if site_counts[st] < 3}
+
+    # the same social account on 3+ profiles is the brokerage's own, not the agent's
+    url_counts = {}
+    for a_ in agents.values():
+        for su in a_.get("social_urls", ()):
+            url_counts[su] = url_counts.get(su, 0) + 1
+    for a_ in agents.values():
+        if a_.get("social_urls"):
+            mine = {k for (k, u) in a_["social_urls"] if url_counts[(k, u)] < 3}
+            a_["social"] = mine
 
     # merge mailto-only cards into profiles with the same name
     by_name = {}
@@ -727,6 +742,14 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
         web_line = ""
 
     lic = roster_idx.get(norm_name(agent["name"]))
+    nickname_match = False
+    if not lic and roster_idx:
+        first, last = norm_name(agent["name"])
+        same_last = [v for (f, l), v in roster_idx.items() if l == last and last]
+        initial = [v for v in same_last if norm_name(v["name"])[0][:1] == first[:1]]
+        pick = initial if len(initial) == 1 else (same_last if len(same_last) == 1 else [])
+        if pick:
+            lic, nickname_match = pick[0], True
     elsewhere = None
     if not lic and state in ("fl", "tx"):
         elsewhere = statewide_lookup(state, agent["name"])
@@ -764,7 +787,8 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
         "Website & tech fit": "; ".join(tech),
         "Lead for": lead_for,
         "Website opening line": web_line,
-        "License match": ("yes" if lic else
+        "License match": ("yes (same surname, confirm first name: " + lic["name"] + ")"
+                          if lic and nickname_match else "yes" if lic else
                           f"licensed with {elsewhere['brokerage'] or 'no current brokerage'}" if elsewhere else
                           "no roster given" if not roster_idx else "not found in license data"),
         "Dead emails": "; ".join(dead),
@@ -852,6 +876,56 @@ def portal_activity(url):
     return out
 
 
+# ------------------------------------------------------------------ recheck profiles
+
+def recheck_profile(arg):
+    """Emails and own-site links on one agent profile page (for rows left as Find email).
+    arg is the profile URL, optionally prefixed with the agent's name: "Jane Doe=https://...".
+    Only addresses that carry the agent's name count as theirs; others are listed separately."""
+    name, url = (arg.split("=", 1) if "=" in arg and not arg.startswith("http") else ("", arg))
+    if not name:  # take the name from the page address: /team/jane-doe or /agent/12/Jane_Doe
+        slug = re.split(r"[/?#]", urlparse(url).path.rstrip("/"))[-1]
+        name = re.sub(r"[-_]+", " ", re.sub(r"\b(pa|p a|realtor|broker)\b", "", slug, flags=re.I)).strip()
+    first, last = norm_name(name)
+    out = {"url": url, "agent": name, "read": False, "emails": [], "other_emails": [],
+           "own_sites": [], "note": ""}
+    r = fetch(url)
+    html = r.text if r else render(url)
+    if not html:
+        out["note"] = "refused or down"
+        return out
+    if r and not re.search(r"mailto:|@", html):
+        html = render(url) or html  # emails added by JavaScript
+    out["read"] = True
+    found, soup = emails_from_html(html)
+    base = domain_of(url)
+    live = sorted(e for e in found if has_mx(e.split("@")[1]))
+
+    def theirs(e):
+        local = e.split("@")[0]
+        return bool((last and len(last) > 2 and last in local) or
+                    (first and len(first) > 2 and first in local))
+    out["emails"] = [e for e in live if theirs(e)]
+    out["other_emails"] = [e for e in live if not theirs(e)]
+    sites = set()
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        d = domain_of(href) if href.startswith("http") else ""
+        if not d or "." not in d or d == base or d.endswith("." + base) or d in VENDOR_HOMES:
+            continue
+        if any(x in d for x in PORTALS) or any(x in href.lower() for x in NOT_SITES):
+            continue
+        sites.add(f"https://{d}")
+    out["own_sites"] = sorted(sites)[:3]
+    for st in out["own_sites"]:
+        chk = check_site(st)  # on the agent's own site, its contact address is theirs
+        out["emails"] = sorted(set(out["emails"]) | {e for e in chk.get("emails", [])
+                                                     if has_mx(e.split("@")[1])})
+    if not out["emails"] and out["other_emails"]:
+        out["note"] = "only addresses that do not carry the agent's name (office or another agent)"
+    return out
+
+
 # ------------------------------------------------------------------ CLI
 
 def write(rows, out):
@@ -890,6 +964,8 @@ def main():
     fd = sub.add_parser("find")
     fd.add_argument("--state", choices=["fl", "tx"], required=True)
     fd.add_argument("name")
+    rc = sub.add_parser("recheck")
+    rc.add_argument("urls", nargs="+", help="agent profile pages (Source column) of Find email rows")
     ac = sub.add_parser("activity")
     ac.add_argument("urls", nargs="+", help="agent profile URLs on HomeLight, Redfin or HAR")
     s = sub.add_parser("site")
@@ -903,6 +979,8 @@ def main():
         write(roster_for(a.state, a.broker), a.out)
     elif a.cmd == "find":
         print(json.dumps(find_brokerage(a.state, a.name), indent=2))
+    elif a.cmd == "recheck":
+        print(json.dumps([recheck_profile(u) for u in a.urls], indent=2))
     elif a.cmd == "activity":
         print(json.dumps([portal_activity(u) for u in a.urls], indent=2))
     elif a.cmd == "site":
@@ -962,6 +1040,8 @@ def main():
             row["Brokerage"] = a.brokerage_name or (roster[0]["brokerage"] if roster else "")
             row["State"] = a.state.upper() if a.state != "other" else ""
         if a.state in ("fl", "tx"):
+            rows = [r_ for r_ in rows if not (r_["License match"] == "not found in license data"
+                                              and not r_["Email"])]
             rows = [r_ for r_ in rows if not (r_["License match"] == "not found in license data"
                                               and r_["Source"] in ("", a.url))]
         rows.sort(key=lambda x: (x["Status"] != "Ready after checks", -x["Marketing fit count"],

@@ -115,3 +115,22 @@ work for the sister company: Website build + IDX (no site or broken site), IDX i
 (site without listing search), Website refresh (DIY builder or out-of-date copyright),
 CRM setup, Professional email on own domain. Lead for is Marketing, Sister company or Both.
 Rows are ranked by number of marketing gaps.
+
+## Completing "Find email" rows (`recheck`)
+
+```bash
+python agents.py recheck "Jane Doe=https://brokerage.com/team/jane-doe" https://brokerage.com/agent/12/John_Smith
+```
+
+Reads each agent's profile page again (running its JavaScript if needed) and the agent's own
+site if one is linked. Only addresses that carry the agent's name, or come from the agent's
+own site, count as theirs (`emails`); office inboxes and other agents' addresses are listed
+in `other_emails` and must not be used for that agent.
+
+## Podcast rows that need completing
+
+Run `finder.py` on a CSV of the rows marked "Find email", "Check still active" or with no
+status (show, the Apple Podcasts or show URL from Source, host). Apple Podcasts links are
+looked up by ID, so pass them when you have them. The output never overwrites the input
+CSV (it writes `<name>_results.csv` if the names clash). `email_note` warns when the feed
+owner's address belongs to another firm (often a producer or network).
