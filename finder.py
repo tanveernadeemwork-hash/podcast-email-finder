@@ -41,7 +41,18 @@ HOSTING_DOMAINS = (
     "riverside.com", "riverside.fm", "kajabi.com", "rss.com", "podnews.net",
     "youtube.com", "google.com", "soundcloud.com", "audioboom.com",
     "omny.fm", "art19.com", "pinecast.com", "fireside.fm", "squarespace.com",
+    # link-in-bio, newsletter and show-page platforms: their pages carry the platform's
+    # own addresses (privacy@linktr.ee, GDPR contacts), not the show's
+    "linktr.ee", "linktree.com", "flow.page", "beacons.ai", "bio.link", "linkin.bio",
+    "carrd.co", "substack.com", "podpage.com", "podcastpage.io", "podcast.show",
+    "podcasts.com", "blubrry.com", "podbean.com", "castos.com", "captivate.fm",
+    "linkedin.com", "facebook.com", "instagram.com", "x.com", "twitter.com", "tiktok.com",
+    "medium.com", "beehiiv.com", "mailchimp.com", "eventbrite.com", "calendly.com",
 )
+PLATFORM_STEMS = {"audioboom", "acast", "anchor", "buzzsprout", "libsyn", "spotify", "podbean",
+                  "captivate", "redcircle", "spreaker", "simplecast", "megaphone", "transistor",
+                  "riverside", "omny", "linktree", "substack", "apple", "soundcloud", "blubrry",
+                  "podpage", "castos", "iheart", "stitcher", "audible"}
 # Sites that republish other people's podcasts; never the show's own feed.
 BAD_FEED_DOMAINS = ("booksreader.space", "thebookvoice.com", "player.fm",
                     "podcastaddict.com", "listennotes.com", "podchaser.com")
@@ -59,6 +70,15 @@ ROLE_PREFIX = ("info", "hello", "contact", "enquiries", "enquiry", "admin",
                "office", "support", "team", "mail", "sales", "help", "studio",
                "podcast", "press", "media", "marketing", "accounts", "clients",
                "recruitment", "general", "connect", "succeed")
+AVOID_LOCAL = re.compile(
+    r"(support|legal|privacy|gdpr|dpo|dataprotection|data\.?protection|compliance|billing|"
+    r"invoices?|accounts?payable|careers?|jobs|recruit(ing|ment)?|hr|abuse|webmaster|"
+    r"unsubscribe|bounce|postmaster|noreply|security|copyright|dmca|orders?|returns)([._-]|$)", re.I)
+# Production companies, studios and networks that publish their own address in shows they make
+PRODUCER_DOMAIN = re.compile(
+    r"(productions?|podcasting|podcastproduction|podproduction|podcaststudio|podstudio|"
+    r"podcastediting|podwheels|launchpod|lowerstreet|proudmouth|podsquad|podfly|"
+    r"dragonsflightstudio|podcastco|podcastfactory)", re.I)
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 CO_NUM_RE = re.compile(
     r"(?:company|registration|registered|reg\.?|crn)[^0-9A-Za-z]{0,3}"
@@ -72,6 +92,8 @@ CO_NAME_RE = re.compile(
 PAGE_HINT = re.compile(
     r"contact|about|privacy|legal|terms|imprint|guest|team|work-with|"
     r"sponsor|podcast|get-in-touch|enquir", re.I)
+TOP_PAGE = re.compile(r"contact|get-in-touch|enquir|about|team|work-with", re.I)
+LEGAL_PAGE = re.compile(r"privacy|legal|terms|imprint", re.I)
 PRODUCER_HINT = re.compile(
     r"(produced by|production by|edited by|editing by|our producer|"
     r"podcast production|in association with)[^.\n]{0,80}", re.I)
@@ -84,23 +106,36 @@ session = requests.Session()
 session.headers["User-Agent"] = UA
 
 
+RETRY_HOSTS = ("company-information.service.gov.uk", "itunes.apple.com", "dns.google")
+
+
 def get(url, **kw):
     """GET a URL; returns the response on 200, else None. http:// links are
-    tried as https:// first (most sites support it, some networks block http)."""
+    tried as https:// first (most sites support it, some networks block http).
+    429 (too many requests) is retried with a pause everywhere; Companies House,
+    Apple and DNS lookups also retry 403, which they send when rate limiting."""
     tries = [url]
     if url.startswith("http://"):
         tries.insert(0, "https://" + url[7:])
-    for attempt in range(2):
+    patient = any(h in url for h in RETRY_HOSTS)
+    for attempt in range(5 if patient else 2):
+        wait = 2
         for u in tries:
             try:
                 r = session.get(u, timeout=TIMEOUT, allow_redirects=True, **kw)
                 if r.status_code == 200:
                     return r
+                if r.status_code == 429 or (patient and r.status_code == 403):
+                    ra = r.headers.get("Retry-After", "")
+                    wait = min(int(ra), 60) if ra.isdigit() else 5 * (attempt + 1)
+                    continue
                 if r.status_code in (403, 404, 410):
                     return None  # a real refusal; retrying will not help
             except requests.RequestException:
                 pass
-        time.sleep(2)
+        if attempt == 1 and not patient:
+            break
+        time.sleep(wait)
     return None
 
 
@@ -134,7 +169,9 @@ HOSTING_EMAIL_DOMAINS = ("acast.com", "anchor.fm", "buzzsprout.com", "libsyn.com
                          "podbean.com", "spotify.com", "redcircle.com", "spreaker.com", "simplecast.com",
                          "megaphone.fm", "transistor.fm", "riverside.fm", "kajabi.com", "rss.com",
                          "omny.fm", "audioboom.com", "art19.com", "soundcloud.com", "podigee.io",
-                         "beehiiv.com", "substack.com", "fireside.fm", "pinecast.com", "castos.com")
+                         "beehiiv.com", "substack.com", "fireside.fm", "pinecast.com", "castos.com",
+                         "linktr.ee", "linktree.com", "flow.page", "beacons.ai", "podpage.com",
+                         "blubrry.com", "podcast.show", "apple.com", "privaterelay.appleid.com")
 
 
 def is_hosting_email(e):
@@ -272,6 +309,7 @@ def parse_feed(url):
         "latest_date": recent[0]["date"] if recent and recent[0]["date"] else None,
         "episode_count": len(items),
         "notes": notes,
+        "new_feed": txt(ch, "itunes:new-feed-url"),
     }
 
 
@@ -288,8 +326,7 @@ def crawl_site(url, max_pages=8, extra=()):
     site = domain_of(base)
     queue, seen = [base], set()
     candidates = [u for u in extra if domain_of(u) == site]
-    for path in ("/contact", "/contact-us", "/privacy-policy", "/privacy",
-                 "/about"):
+    for path in ("/contact", "/contact-us", "/about", "/privacy-policy", "/privacy"):
         candidates.append(urljoin(base, path))
     first = True
     while queue and len(seen) < max_pages:
@@ -318,13 +355,18 @@ def crawl_site(url, max_pages=8, extra=()):
                             for n in CO_NAME_RE.findall(text)}
         out["pages"].append(u)
         if u == base or u == home.url:
+            found_links = []
             for a in soup.select("a[href]"):
                 href = urljoin(base, a["href"].split("#")[0])
                 if domain_of(href) == site and (
                         PAGE_HINT.search(href) or PAGE_HINT.search(a.get_text())):
-                    if href not in queue and href not in seen:
-                        queue.append(href)
-            queue.extend(c for c in candidates if c not in queue)
+                    if href not in queue and href not in seen and href not in found_links:
+                        found_links.append(href)
+            # Contact, about and legal pages first; episode and article pages rarely list emails
+            # and used to use up the page budget before /contact was reached.
+            ordered = sorted(found_links + [c for c in candidates if c not in found_links],
+                             key=lambda h: (0 if TOP_PAGE.search(h) else 1 if LEGAL_PAGE.search(h) else 2))
+            queue.extend(ordered)
     return out
 
 
@@ -335,12 +377,16 @@ def ch_get(path, **params):
     key = os.environ.get("COMPANIES_HOUSE_API_KEY")
     if key and key != "proxy-injected":
         auth = (key, "")
-    try:
-        r = requests.get(CH_API + path, params=params, auth=auth, timeout=TIMEOUT)
-        if r.status_code == 200:
-            return r.json()
-    except requests.RequestException:
-        pass
+    for attempt in range(4):
+        try:
+            r = requests.get(CH_API + path, params=params, auth=auth, timeout=TIMEOUT)
+            if r.status_code == 200:
+                return r.json()
+            if r.status_code != 429:
+                return None
+        except requests.RequestException:
+            pass
+        time.sleep(5 * (attempt + 1))  # rate limited (600 requests per 5 minutes)
     return None
 
 
@@ -454,6 +500,8 @@ GENERIC_CO_WORDS = {"podcast", "podcasts", "the", "co", "pty", "uk", "company", 
 
 
 def plausible_company_name(name):
+    if any(st in norm(name) for st in PLATFORM_STEMS):
+        return False  # "Audioboom Limited" in a footer is the host platform, not the show's firm
     words = [w for w in re.findall(r"[A-Za-z0-9&']+", name)]
     core = [w for w in words if w.lower() not in GENERIC_CO_WORDS]
     return bool(core) and len(" ".join(core)) >= 4 and not name.strip().startswith(".")
@@ -496,7 +544,8 @@ def match_company(site, hint_names):
     # A name-only guess that finds only a dissolved or closed firm is probably the wrong firm:
     # report "no company found" rather than a misleading SKIP.
     for name in hint_names:
-        if not name or len(name) < 5 or name.lower() in GENERIC_CO_WORDS:
+        if not name or len(name) < 5 or name.lower() in GENERIC_CO_WORDS \
+                or any(st in norm(name) for st in PLATFORM_STEMS):
             continue
         num = ch_search_exact(name)
         if num:
@@ -515,7 +564,8 @@ def has_mx(domain, cache={}):
     return cache[domain]
 
 
-def rank_emails(cands, company_domains):
+def rank_emails(cands, company_domains, host_names=()):
+    host_parts = {p.lower() for h in host_names for p in re.findall(r"[A-Za-z]{3,}", h or "")}
     ranked = []
     for email, info in cands.items():
         local, dom = email.split("@", 1)
@@ -528,6 +578,13 @@ def rank_emails(cands, company_domains):
         is_role = any(local == p or local.startswith(p + ".") for p in ROLE_PREFIX)
         if not is_role:
             score += 1
+        if host_parts and any(p in local for p in host_parts):
+            score += 2  # the host's own address
+        if AVOID_LOCAL.match(local):
+            score -= 3  # support@, legal@, privacy@, careers@ ...: below hello@ / info@
+        producer = PRODUCER_DOMAIN.search(dom) or (dom in FREEMAIL and PRODUCER_DOMAIN.search(local))
+        if producer and not (company_domains and dom in company_domains):
+            score -= 2
         if dom in FREEMAIL:
             score -= 2
         if info["source"] == "episode_notes" and dom not in company_domains:
@@ -536,7 +593,12 @@ def rank_emails(cands, company_domains):
         if not mx:
             continue  # domain cannot receive mail (often a scraping typo)
         ranked.append({"email": email, "source": info["source"],
-                       "note": ("feed owner at a different domain from the show's site; may be a "
+                       "note": ("looks like a podcast producer, studio or network address, not the "
+                                "show's own business; prefer another address"
+                                if producer and not (company_domains and dom in company_domains) else
+                                "role address for support, legal or privacy, not business enquiries"
+                                if AVOID_LOCAL.match(local) else
+                                "feed owner at a different domain from the show's site; may be a "
                                 "producer or network, confirm"
                                 if info["source"] == "rss_owner" and company_domains
                                 and dom not in company_domains and dom not in FREEMAIL else ""),
@@ -596,6 +658,20 @@ def process(row, country="uk"):
     feed = parse_feed(feed_url) if feed_url else None
     if apple and feed is None and apple["feed"] != feed_url:
         feed = parse_feed(apple["feed"])
+    if feed and feed.get("new_feed") and feed["new_feed"] != feed_url:
+        moved = parse_feed(feed["new_feed"])  # the show moved host and said so in its old feed
+        if moved:
+            feed_url, feed = feed["new_feed"], moved
+    if feed and exact and feed["latest_date"] and \
+            (datetime.now(timezone.utc) - feed["latest_date"]).days > ACTIVE_DAYS:
+        # Apple sometimes still lists a show's old feed; a newer feed under the same name wins.
+        alt = find_feed(show, "us" if country == "us" else "gb")
+        if alt and alt["feed"] != feed_url and alt["match"] >= 2:
+            alt_feed = parse_feed(alt["feed"])
+            if alt_feed and alt_feed["latest_date"] and alt_feed["latest_date"] > feed["latest_date"]:
+                out["issues"].append(f"Apple link points to an old feed ({feed_url}); "
+                                     f"used the newer feed with the same name")
+                feed_url, feed = alt["feed"], alt_feed
     out["feed"] = feed_url
     if not feed:
         out["issues"].append("feed not found")
@@ -687,7 +763,12 @@ def process(row, country="uk"):
     if feed["owner_email"] and not has_mx(domain_of(feed["owner_email"])):
         out["issues"].append(
             f"feed email {feed['owner_email']} cannot receive mail (domain has no mail server)")
-    ranked = rank_emails(cands, seen_dom | ({od} if od else set()))
+    # The show's own domains come from its feed link or the given page. The feed owner's
+    # domain is crawled too, but it is not counted as the show's own: it is often the producer's.
+    show_dom = {domain_of(u) for u in (feed["link"], given_url)
+                if u and u.startswith("http") and not is_hosting(u)}
+    ranked = rank_emails(cands, show_dom or (seen_dom | ({od} if od else set())),
+                         [row.get("host") or "", feed["owner_name"]])
     out["emails"] = ranked
     out["best_email"] = ranked[0]["email"] if ranked and ranked[0]["score"] > 0 else None
 

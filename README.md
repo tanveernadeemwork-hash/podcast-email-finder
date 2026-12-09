@@ -43,6 +43,17 @@ proxy. Anywhere else, set `COMPANIES_HOUSE_API_KEY`. With no key available, the
 finder reads the same facts (name, status, type, active officers, search) from the
 public Companies House website instead, and says so once on stderr.
 
+Email ranking: the host's own address first, then a named address at the show's own
+domain, then hello@ / info@. Support, legal, privacy, billing and careers addresses rank
+last and get an `email_note`, as do addresses that look like a podcast producer, studio or
+network (for example a "...productions" domain). A feed owner's domain is crawled but not
+treated as the show's own. Link-in-bio, newsletter and show-page platforms (Linktree,
+flow.page, Substack, Podpage and similar) are never treated as the show's website, and
+hosting platforms (Audioboom, Acast...) are never matched as the show's company.
+If an Apple link points to a feed that stopped publishing, the finder follows the feed's
+`itunes:new-feed-url` or a newer feed with the same name, and says so in `issues`.
+Companies House rate limits (429, or 403 from the public website) are retried with pauses.
+
 ## Limits
 
 - Some sites refuse automated visits. They are listed under `issues` for a manual check;
@@ -125,7 +136,20 @@ python agents.py recheck "Jane Doe=https://brokerage.com/team/jane-doe" https://
 Reads each agent's profile page again (running its JavaScript if needed) and the agent's own
 site if one is linked. Only addresses that carry the agent's name, or come from the agent's
 own site, count as theirs (`emails`); office inboxes and other agents' addresses are listed
-in `other_emails` and must not be used for that agent.
+in `other_emails` and must not be used for that agent. Initials (`wg@` for William Grant) and
+short first-name forms (`kat@` for Katherine) also count; `note` then asks you to confirm them.
+A linked site counts as the agent's own only when its address or text names the agent, and
+only its own-domain or free-mail addresses are used. Government, school, church and other
+.org sites, GitHub, calendar links and "Website by ..." designer credits are never an agent's
+own site.
+
+Brokerage size: `brokerages --state tx --county X` lists firms with at least 3 agents in that
+county, filtered and sorted by their STATEWIDE active agent count (`active_agents`;
+`active_agents_in_county` is also given). If a crawl's `licensed_agents` is over 80, the firm
+is too big for the 6 to 80 target. Agent profile links that are just a name
+(`/beth-shaw/`) are followed. Before giving a wrong-firm WARNING, the crawl looks up where
+the site's agents are licensed; when most hold a license whose name shares the brokerage's
+name (a second office or trading name), it does not warn.
 
 ## Podcast rows that need completing
 

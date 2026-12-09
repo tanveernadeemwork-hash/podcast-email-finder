@@ -209,14 +209,28 @@ def tx_brokerages(county=None, min_agents=1, max_agents=10**6):
     rows = tx_query(**{"$select": "related_license_number,related_license_full_name,count(*) AS n",
                        "$where": where, "$group": "related_license_number,related_license_full_name",
                        "$order": "n DESC", "$limit": 5000})
+    # A county count hides big firms (a 600-agent brokerage may have 40 agents in one county),
+    # so the size filter uses each firm's statewide count.
+    statewide = {}
+    lics = [r["related_license_number"] for r in rows if int(r["n"]) >= (3 if county else 1)]
+    for i in range(0, len(lics), 100):
+        chunk = ",".join("'" + l.replace("'", "") + "'" for l in lics[i:i + 100])
+        for r in tx_query(**{"$select": "related_license_number,count(*) AS n",
+                             "$where": "license_type='Sales Agent' AND status='Active' AND "
+                                       f"related_license_number IN ({chunk})",
+                             "$group": "related_license_number", "$limit": 5000}):
+            statewide[r["related_license_number"]] = int(r["n"])
     out = []
     for r in rows:
-        n = int(r["n"])
+        lic = r["related_license_number"]
+        n = statewide.get(lic)
+        if n is None:
+            continue  # fewer than 3 agents in this county: not a local office here
         if min_agents <= n <= max_agents:
-            out.append({"license": r["related_license_number"],
-                        "name": r.get("related_license_full_name", ""),
-                        "county": county or "", "active_agents_in_county": n})
-    return out
+            out.append({"license": lic, "name": r.get("related_license_full_name", ""),
+                        "county": county or "", "active_agents": n,
+                        "active_agents_in_county": int(r["n"])})
+    return sorted(out, key=lambda x: -x["active_agents"])
 
 
 def tx_roster(broker):
@@ -364,6 +378,39 @@ IDX_RE = re.compile(r"idxbroker|showcaseidx|ihomefinder|diverse-solutions|dsidxp
 NEWSLETTER_RE = re.compile(r"newsletter|subscribe|sign up for (our|my) (updates|emails|market)|"
                            r"market (report|update)s? (in|to) your inbox|join (our|my) (list|mailing)",
                            re.I)
+
+
+ROLE_LOCALS = {"info", "sales", "office", "admin", "team", "hello", "contact", "support", "listings",
+               "listing", "homes", "home", "realty", "mail", "leads", "agent", "agents", "broker",
+               "frontdesk", "reception", "marketing", "rentals", "rent", "manager", "jobs", "careers",
+               "billing", "accounting", "closing", "closings", "transactions", "hr", "web", "news"}
+
+
+def address_is_theirs(local, first, last):
+    """'' if the address does not point to this agent; 'name' when it carries their first
+    or last name; 'short' for initials (wg@) or a short form of the first name (kat@, susi@)."""
+    local = local.lower()
+    if (last and len(last) > 2 and last in local) or (first and len(first) > 2 and first in local):
+        return "name"
+    letters = re.sub(r"[^a-z]", "", local)
+    if letters in ROLE_LOCALS:
+        return ""
+    if first and last and letters == first[0] + last[0]:
+        return "short"
+    if first and len(letters) >= 3 and letters == local and len(letters) <= len(first) + 1 \
+            and letters[:3] == first[:3]:
+        return "short"
+    return ""
+
+
+# Links that are never an agent's own website: government, schools, code and calendar hosts,
+# churches and other organisations.
+NOT_OWN_SITE = re.compile(r"\.(gov|edu|mil|org|us)$|(^|\.)(github\.com|github\.io|gitlab\.com|"
+                          r"google\.com|calendar\.app\.google|app\.google|calendly\.com|"
+                          r"linktr\.ee|youtu\.be)$|school|academy|university|college|church|"
+                          r"ministr|chamber|association", re.I)
+DESIGNER_TEXT = re.compile(r"(website|site|web design|designed|developed|built|powered|hosted|"
+                           r"marketing|seo)\s*(by|:)|design by|web design", re.I)
 
 
 def detect_platform(html_lower):
@@ -522,8 +569,18 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
         if PROFILE_HINT.search(urlparse(href).path) or PROFILE_QUERY.search(href) or looks_like_name(text):
             if href not in profiles:
                 profiles.append(href)
+    def slug_is_name(p):
+        slug = [w for w in re.split(r"[-_/]+", urlparse(p).path.lower()) if w][-1:] or [""]
+        words = re.findall(r"[a-z]+", slug[0])
+        if len(words) < 2 or len(words) > 4:
+            return False
+        if roster_keys and norm_name(" ".join(words)) in roster_keys:
+            return True
+        txt = link_names.get(p, "").lower()
+        return bool(txt) and words[0] in txt and words[-1] in txt
     profiles = [p for p in profiles
-                if PROFILE_HINT.search(urlparse(p).path) or PROFILE_QUERY.search(p)] or profiles
+                if PROFILE_HINT.search(urlparse(p).path) or PROFILE_QUERY.search(p)
+                or slug_is_name(p)] or profiles
     if len(profiles) > MAX_PROFILES:
         issues.append(f"{len(profiles)} profile links, only the first {MAX_PROFILES} followed")
 
@@ -560,8 +617,12 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
                 if dom in href.lower():
                     social.add(k)
                     social_urls.add((k, href.lower().split("?")[0].rstrip("/")))
-            if d in VENDOR_HOMES or any(x in href.lower() for x in NOT_SITES):
+            if d in VENDOR_HOMES or any(x in href.lower() for x in NOT_SITES) or NOT_OWN_SITE.search(d):
                 continue
+            ctx = a.get_text(" ", strip=True) + " " + (a.parent.get_text(" ", strip=True)[:120]
+                                                         if a.parent else "")
+            if DESIGNER_TEXT.search(ctx):
+                continue  # "Website by ..." credit in the footer
             if not any(x in d for x in PORTALS) and not re.search(r"\.(pdf|jpg|png)$", href, re.I):
                 sites.add(f"https://{d}")
         key = p
@@ -616,8 +677,7 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
     for a_ in agents.values():
         first, last = norm_name(a_["name"])
         for e in list(a_["emails"] & shared):
-            local = e.split("@")[0]
-            if not ((last and len(last) > 2 and last in local) or (first and len(first) > 2 and first in local)):
+            if not address_is_theirs(e.split("@")[0], first, last):
                 a_["emails"].discard(e)
     if shared:
         issues.append("site-wide address(es) on most profiles kept only for the agent they name: "
@@ -638,8 +698,8 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
         if dom != brokerage_dom:
             return True  # own domain or free-mail address
         # at the brokerage's domain, only count an address that carries the agent's name
-        return bool((last and len(last) > 2 and last in local) or
-                    (first and len(first) > 2 and first in local))
+        # (or their initials or a short form of the first name, such as kat@ for Katherine)
+        return bool(address_is_theirs(local, first, last))
     emails = sorted(e for e in agent["emails"]
                     if personal(e) and has_mx(e.split("@")[1]))
     dead = sorted(set(agent["emails"]) - set(emails))
@@ -902,25 +962,43 @@ def recheck_profile(arg):
     live = sorted(e for e in found if has_mx(e.split("@")[1]))
 
     def theirs(e):
-        local = e.split("@")[0]
-        return bool((last and len(last) > 2 and last in local) or
-                    (first and len(first) > 2 and first in local))
+        return bool(address_is_theirs(e.split("@")[0], first, last))
     out["emails"] = [e for e in live if theirs(e)]
     out["other_emails"] = [e for e in live if not theirs(e)]
+    shorts = [e for e in out["emails"] if address_is_theirs(e.split("@")[0], first, last) == "short"]
+    if shorts:
+        out["note"] = ("short address matched by initials or first-name form, confirm it is theirs: "
+                       + ", ".join(shorts))
     sites = set()
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
         d = domain_of(href) if href.startswith("http") else ""
         if not d or "." not in d or d == base or d.endswith("." + base) or d in VENDOR_HOMES:
             continue
-        if any(x in d for x in PORTALS) or any(x in href.lower() for x in NOT_SITES):
+        if any(x in d for x in PORTALS) or any(x in href.lower() for x in NOT_SITES) \
+                or NOT_OWN_SITE.search(d):
             continue
+        ctx = a.get_text(" ", strip=True) + " " + (a.parent.get_text(" ", strip=True)[:120]
+                                                     if a.parent else "")
+        if DESIGNER_TEXT.search(ctx):
+            continue  # the web designer's credit, not the agent's site
         sites.add(f"https://{d}")
     out["own_sites"] = sorted(sites)[:3]
     for st in out["own_sites"]:
-        chk = check_site(st)  # on the agent's own site, its contact address is theirs
-        out["emails"] = sorted(set(out["emails"]) | {e for e in chk.get("emails", [])
-                                                     if has_mx(e.split("@")[1])})
+        # Count a linked site as the agent's own only if it names them (in its address or text);
+        # then its addresses at its own domain (or free mail) are theirs.
+        d = domain_of(st)
+        page = fetch(st)
+        txt = (page.text if page else "").lower()
+        if not ((last and len(last) > 2 and (last in d or re.search(r"\b" + re.escape(last) + r"\b", txt)))
+                or (first and len(first) > 3 and first in d)):
+            out.setdefault("skipped_sites", []).append(st)
+            continue
+        chk = check_site(st)
+        out["emails"] = sorted(set(out["emails"]) | {
+            e for e in chk.get("emails", [])
+            if has_mx(e.split("@")[1]) and (e.split("@")[1] == d or e.split("@")[1] in FREEMAIL
+                                           or theirs(e))})
     if not out["emails"] and out["other_emails"]:
         out["note"] = "only addresses that do not carry the agent's name (office or another agent)"
     return out
@@ -1011,6 +1089,21 @@ def main():
                 # firm, even when the name matches (two firms can share a name).
             else:
                 hits = name_hits + (1 if surname_hits >= 1 else 0)
+            if page_text and hits == 0 and a.state and named:
+                # Before warning, ask the license data where the site's agents are licensed.
+                # The same firm often holds a second license (another office or trading name).
+                firms = {}
+                for ag in named[:6]:
+                    rec = statewide_lookup(a.state, ag["name"])
+                    if rec and rec.get("brokerage"):
+                        firms[rec["brokerage"]] = firms.get(rec["brokerage"], 0) + 1
+                top = max(firms, key=firms.get) if firms else ""
+                if top and firms[top] >= 2 and any(w in top.lower() for w in name_words):
+                    hits = 1
+                    issues.append(f"site's agents are licensed under '{top}', a related license of "
+                                  "this brokerage; agents matched statewide")
+                elif top and firms[top] >= 2:
+                    issues.append(f"site's agents are licensed with '{top}'")
             if page_text and hits == 0:
                 issues.append("WARNING: this site shows neither the brokerage's name nor any of its "
                               "licensed agents' surnames; it may belong to a different firm")
