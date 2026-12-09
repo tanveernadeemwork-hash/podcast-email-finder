@@ -194,13 +194,28 @@ def find_feed(show, country="gb"):
             overlap = len(set(re.findall(r"\w+", show.lower())) &
                           set(re.findall(r"\w+", res["collectionName"].lower())))
             score = 1 if overlap >= 2 else 0
-        if score > best_score:
+        recent = res.get("releaseDate", "")
+        if score > best_score or (score == best_score and score and
+                                  recent > (best or {}).get("releaseDate", "")):
             best, best_score = res, score
     if not best:
         return None
     return {"feed": best["feedUrl"], "apple": best.get("collectionViewUrl"),
             "apple_name": best.get("collectionName"),
             "apple_artist": best.get("artistName"), "match": best_score}
+
+
+def apple_lookup(url):
+    """Exact feed for an Apple Podcasts link (…/id123456789)."""
+    m = re.search(r"podcasts\.apple\.com/.*?id(\d{5,})", url or "")
+    if not m:
+        return None
+    r = get("https://itunes.apple.com/lookup", params={"id": m.group(1), "entity": "podcast"})
+    for res in (r.json().get("results", []) if r else []):
+        if res.get("feedUrl"):
+            return {"feed": res["feedUrl"], "apple": res.get("collectionViewUrl"),
+                    "apple_name": res.get("collectionName"), "match": 3}
+    return None
 
 
 def guess_feed_from_url(url):
@@ -291,6 +306,13 @@ def crawl_site(url, max_pages=8, extra=()):
             out["emails"].setdefault(e, u)
         text = soup.get_text(" ")
         out["text"] += " " + text[:20000]
+        # Guests' firms ("In conversation with Jo Bloggs from Acme Ltd") are not the show's company
+        text = re.sub(r"[^.\n]{0,120}\b(in conversation with|joined by|interview with|interviews|"
+                      r"speaks? (to|with)|talks? (to|with)|chats? with|featuring|our guest|guest is|"
+                      r"welcomes?)\b[^.\n]{0,160}", " ", text, flags=re.I)
+        # "Website by Frank Holmes Ltd" names the designer, not the show's company
+        text = re.sub(r"(website|web site|site|web design|designed|built|developed|powered|hosted|"
+                      r"seo|marketing)\s*(by|:)[^.\n|]{0,80}", " ", text, flags=re.I)
         out["co_numbers"] |= {n.upper() for n in CO_NUM_RE.findall(text)}
         out["co_names"] |= {re.sub(r"\s+", " ", n).strip()
                             for n in CO_NAME_RE.findall(text)}
@@ -404,6 +426,7 @@ def ch_profile(number):
 
 
 def ch_search_exact(name):
+    name = re.sub(r"['’]s\b", "", name)
     if not ch_api_works():
         r = get(f"{CH_WEB}/search/companies", params={"q": name})
         items = []
@@ -416,9 +439,9 @@ def ch_search_exact(name):
         res = {"items": items}
     else:
         res = ch_get("/search/companies", q=name, items_per_page=5) or {}
-    target = norm(re.sub(r"\b(limited|ltd|llp|plc)\b\.?", "", name, flags=re.I))
+    target = norm(re.sub(r"\b(limited liability partnership|limited|ltd|llp|l\.l\.p|plc)\b\.?", "", name, flags=re.I))
     for item in res.get("items", []):
-        title = norm(re.sub(r"\b(limited|ltd|llp|plc)\b\.?", "",
+        title = norm(re.sub(r"\b(limited liability partnership|limited|ltd|llp|l\.l\.p|plc)\b\.?", "",
                             item.get("title", ""), flags=re.I))
         if title and title == target:
             return item.get("company_number")
@@ -447,7 +470,13 @@ def match_company(site, hint_names):
     # name's last 6..2 words, longest first. Keep an inactive match only as
     # a fallback in case an active one turns up.
     tried, fallback = set(), None
-    for raw in sorted(site["co_names"], key=len):
+    stems = {norm(d.split(".")[0]) for d in site.get("domains", [])}
+
+    def domain_first(n):
+        core = norm(re.sub(r"\b(limited liability partnership|limited|ltd|llp|l\.l\.p|plc)\b\.?", "", n, flags=re.I))
+        hit = any(len(st) >= 4 and (st in core or (len(core) >= 4 and core in st)) for st in stems)
+        return (0 if hit else 1, len(n))
+    for raw in sorted(site["co_names"], key=domain_first):
         words = raw.split()
         for n in range(min(len(words), 6), 1, -1):
             name = " ".join(words[-n:])
@@ -491,6 +520,9 @@ def rank_emails(cands, company_domains):
     for email, info in cands.items():
         local, dom = email.split("@", 1)
         score = {"rss_owner": 3, "website": 2, "episode_notes": 2}.get(info["source"], 1)
+        if info["source"] == "rss_owner" and company_domains and dom not in company_domains \
+                and dom not in FREEMAIL:
+            score -= 2  # feed owner at another firm's domain: often the producer, not the host
         if dom in company_domains:
             score += 2
         is_role = any(local == p or local.startswith(p + ".") for p in ROLE_PREFIX)
@@ -504,6 +536,10 @@ def rank_emails(cands, company_domains):
         if not mx:
             continue  # domain cannot receive mail (often a scraping typo)
         ranked.append({"email": email, "source": info["source"],
+                       "note": ("feed owner at a different domain from the show's site; may be a "
+                                "producer or network, confirm"
+                                if info["source"] == "rss_owner" and company_domains
+                                and dom not in company_domains and dom not in FREEMAIL else ""),
                        "where": info["where"], "kind": "generic" if is_role else "named",
                        "freemail": dom in FREEMAIL, "mx": mx, "score": score})
     return sorted(ranked, key=lambda x: -x["score"])
@@ -549,7 +585,11 @@ def process(row, country="uk"):
     out = {"show": show, "input_url": given_url, "issues": []}
 
     feed_url = guess_feed_from_url(given_url)
-    apple = find_feed(show, "us" if country == "us" else "gb")
+    exact = apple_lookup(given_url)
+    if exact:
+        feed_url = exact["feed"]
+        out["apple"] = exact["apple"]
+    apple = exact or find_feed(show, "us" if country == "us" else "gb")
     if apple and (not feed_url or apple["match"] >= 2):
         feed_url = feed_url or apple["feed"]
         out["apple"] = apple.get("apple")
@@ -607,6 +647,7 @@ def process(row, country="uk"):
         merged["pages"] += crawl["pages"]
         merged["text"] += crawl["text"]
     out["websites"] = sorted(seen_dom)
+    merged["domains"] = sorted(seen_dom)
 
     # company
     if country == "us":
@@ -621,7 +662,15 @@ def process(row, country="uk"):
         prof, how = None, ""
         out["company_match"] = ""
     else:
-        prof, how = match_company(merged, [d.split(".")[0] for d in seen_dom])
+        # Names to try on Companies House when the site gives none: the feed's author and owner,
+        # and the show title without "podcast"/"show"; exact matches only, active firms only.
+        freemail_names = [e.split("@")[0] for e in cands
+                          if e.split("@")[-1] in FREEMAIL and re.fullmatch(r"[a-z]{6,}", e.split("@")[0])]
+        show_names = freemail_names + [feed.get("author", ""), feed.get("owner_name", ""),
+                      re.sub(r"\b(the|podcast|show|with .*)$", "", feed.get("title", "") or show,
+                             flags=re.I)]
+        prof, how = match_company(merged, [n.strip() for n in show_names if n and n.strip()] +
+                                  [d.split(".")[0] for d in seen_dom])
     if country != "us":
         out["company"] = prof
         out["company_match"] = how
@@ -671,8 +720,10 @@ def to_row(r):
         "status": r["status"],
         "best_email": r.get("best_email") or "",
         "email_source": r["emails"][0]["source"] if r.get("best_email") else "",
+        "email_note": r["emails"][0].get("note", "") if r.get("best_email") else "",
         "other_emails": "; ".join(e["email"] for e in r["emails"][1:4]),
         "latest_episode": r.get("latest_episode", ""),
+        "latest_date": r.get("latest_episode", ""),
         "days_since": r.get("days_since", ""),
         "latest_title": r.get("latest_title", ""),
         "host": r.get("host", ""),
@@ -695,6 +746,10 @@ def main():
     ap.add_argument("--country", choices=["uk", "us"], default="uk",
                     help="uk: Companies House and PECR checks; us: no registry, CAN-SPAM note")
     a = ap.parse_args()
+    if os.path.abspath(a.out + ".csv") == os.path.abspath(a.input):
+        a.out += "_results"
+        print(f"output would overwrite the input list; writing {a.out}.csv and {a.out}.json instead",
+              file=sys.stderr)
     with open(a.input, newline="", encoding="utf-8") as f:
         rows = [r for r in csv.DictReader(f) if r.get("show")]
 
