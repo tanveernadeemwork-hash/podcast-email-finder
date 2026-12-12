@@ -108,7 +108,9 @@ More `crawl` rules:
 - Listing media vendors (view.homeprimemedia.com, Matterport, Aryeo, virtual tour and
   photography sites) are never an agent's own website.
 - Profiles whose role line says loan officer, NMLS number, title, escrow, closing, office or
-  property management staff are logged as `Skip` with "not a sales agent" in Signals.
+  property management staff are logged as `Skip` with "not a sales agent" in Signals. So are
+  people not in license data whose email is at a mortgage, title, escrow or insurance firm
+  (a licensed agent with a side business stays an agent).
 - Pages reached only because their title or link looked like a name (area guides, blog pages
   such as "Design Matters") are dropped unless the license data knows the person; the
   summary's issues list what was dropped.

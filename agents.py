@@ -702,7 +702,14 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
         agents[key].setdefault("social_urls", set()).update(social_urls)
 
     # 4. a team page that lists names with no links: keep names that match licensed agents
-    if sum(1 for a_ in agents.values() if looks_like_name(a_["name"])) < 2:
+    def credible(a_):
+        # a real agent entry: an email, an /agents/-style profile, or a licensed name;
+        # not a page whose link text only looked like a name ("San Marco")
+        return looks_like_name(a_["name"]) and (
+            a_["emails"] or PROFILE_HINT.search(urlparse(a_.get("profile") or "").path or "")
+            or PROFILE_QUERY.search(a_.get("profile") or "")
+            or (roster_keys and norm_name(a_["name"]) in roster_keys))
+    if sum(1 for a_ in agents.values() if credible(a_)) < 2:
         surnames = {k[1] for k in (roster_keys or ()) if len(k[1]) > 2}
         listed = []
         for tag in soup.find_all(["h2", "h3", "h4", "h5", "h6", "strong", "b", "p", "span", "li", "div"]):
@@ -898,6 +905,12 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
     elsewhere = None
     if not lic and state in ("fl", "tx"):
         elsewhere = statewide_lookup(state, agent["name"])
+    # Not licensed anywhere and writing from a mortgage, title or insurance firm: office partner
+    # staff listed on the site. (A licensed agent with a side business stays an agent.)
+    if not agent.get("non_agent_role") and best and not (lic or elsewhere) and \
+            re.search(r"mortgage|lending|loans?\b|title|escrow|closing|insurance", best.split("@")[1]):
+        agent["non_agent_role"] = (f"email at {best.split('@')[1]}, a mortgage, title or insurance "
+                                   "firm, and not in license data")
     if agent.get("non_agent_role"):
         status = "Skip"
         signals.insert(0, f"not a sales agent: profile says {agent['non_agent_role'].lower()}")
