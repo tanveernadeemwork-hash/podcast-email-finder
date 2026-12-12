@@ -66,6 +66,14 @@ JUNK_EMAIL = re.compile(
     r"@(anchor|buzzsprout|libsyn|captivate|acast|podbean|spotify|redcircle|"
     r"spreaker|simplecast|megaphone|transistor|riverside|kajabi|rss)\.)",
     re.I)
+# Placeholder addresses left in website templates and form builders (filler@godaddy.com,
+# yourname@..., user@...): never a real contact.
+PLACEHOLDER_EMAIL = re.compile(
+    r"^(filler|yourname|your\.?name|your\.?email|youremail|name|user|username|someone|somebody|"
+    r"firstname|first\.last|firstname\.lastname|john\.?doe|jane\.?doe|test|sample|"
+    r"placeholder|xxx+)@"
+    r"|@(godaddy|wix|squarespace|weebly|mysite|yoursite|yourdomain|yourcompany|company|"
+    r"website|site|test|sample|placeholder)\.(com|net|org)$", re.I)
 ROLE_PREFIX = ("info", "hello", "contact", "enquiries", "enquiry", "admin",
                "office", "support", "team", "mail", "sales", "help", "studio",
                "podcast", "press", "media", "marketing", "accounts", "clients",
@@ -118,11 +126,13 @@ def get(url, **kw):
     if url.startswith("http://"):
         tries.insert(0, "https://" + url[7:])
     patient = any(h in url for h in RETRY_HOSTS)
+    get.last_status[url] = None
     for attempt in range(5 if patient else 2):
         wait = 2
         for u in tries:
             try:
                 r = session.get(u, timeout=TIMEOUT, allow_redirects=True, **kw)
+                get.last_status[url] = r.status_code
                 if r.status_code == 200:
                     return r
                 if r.status_code == 429 or (patient and r.status_code == 403):
@@ -137,6 +147,9 @@ def get(url, **kw):
             break
         time.sleep(wait)
     return None
+
+
+get.last_status = {}
 
 
 def domain_of(url_or_email):
@@ -190,7 +203,8 @@ def extract_emails(text):
     found = set()
     for e in EMAIL_RE.findall(t):
         e = e.strip(".").lower()
-        if not JUNK_EMAIL.search(e) and not is_hosting_email(e):
+        if not JUNK_EMAIL.search(e) and not PLACEHOLDER_EMAIL.search(e) \
+                and not is_hosting_email(e):
             found.add(e)
     return found
 
@@ -239,7 +253,8 @@ def find_feed(show, country="gb"):
         return None
     return {"feed": best["feedUrl"], "apple": best.get("collectionViewUrl"),
             "apple_name": best.get("collectionName"),
-            "apple_artist": best.get("artistName"), "match": best_score}
+            "apple_artist": best.get("artistName"), "match": best_score,
+            "release": best.get("releaseDate", "")}
 
 
 def apple_lookup(url):
@@ -251,7 +266,9 @@ def apple_lookup(url):
     for res in (r.json().get("results", []) if r else []):
         if res.get("feedUrl"):
             return {"feed": res["feedUrl"], "apple": res.get("collectionViewUrl"),
-                    "apple_name": res.get("collectionName"), "match": 3}
+                    "apple_name": res.get("collectionName"),
+                    "apple_artist": res.get("artistName"), "match": 3,
+                    "release": res.get("releaseDate", "")}
     return None
 
 
@@ -557,6 +574,62 @@ def match_company(site, hint_names):
 
 # ---------------------------------------------------------------- mail checks
 
+COMPANY_WORDS = re.compile(
+    r"\b(llc|l\.l\.c|inc|incorporated|corp|corporation|co|company|ltd|limited|llp|pllc|plc|p\.c|"
+    r"group|partners|associates|advisors|advisers|financial|wealth|law|legal|firm|realty|"
+    r"consulting|solutions|services|agency|media|studios?|productions?|network|podcasts?|show|"
+    r"radio|team|enterprises?|holdings|capital|management|marketing|academy|institute|"
+    r"foundation|club|hq|official|the)\b", re.I)
+
+
+def looks_like_person(name):
+    """True for 'Jane Smith', 'Dr. Jane Smith, CFP'; False for 'Smith Wealth Group LLC'."""
+    n = re.sub(r",.*$", "", (name or "").strip())          # drop ", CFP" style suffixes
+    n = re.sub(r"^(dr|mr|mrs|ms|mx|prof)\.?\s+", "", n, flags=re.I)
+    words = re.findall(r"[A-Za-z][A-Za-z'.\-]*", n)
+    if not 2 <= len(words) <= 4 or COMPANY_WORDS.search(n) or re.search(r"[&@/|:0-9]", n):
+        return False
+    return all(w[0].isupper() for w in words if len(w) > 2)
+
+
+ENTITY_STOP = {"llc", "inc", "corp", "corporation", "incorporated", "pllc", "llp", "the", "and",
+               "of", "company", "group", "services", "solutions", "partners", "associates",
+               "podcast", "show", "media", "llc.", "inc.", "pc", "co", "us", "usa", "america",
+               "american", "national", "global", "international", "financial", "law", "firm"}
+
+
+def us_entity_belongs(name, show, feed, host, domains):
+    """A US entity name seen on the site counts only when it shares a distinctive word with
+    the show's own domain, title, feed author or host (not a vendor, client or big firm
+    named in a privacy policy or footer)."""
+    words = {w for w in re.findall(r"[a-z]{3,}", name.lower()) if w not in ENTITY_STOP}
+    if not words:
+        return False
+    ours = " ".join([show, feed.get("title", ""), feed.get("author", ""),
+                     feed.get("owner_name", ""), host or ""]).lower()
+    our_words = {w for w in re.findall(r"[a-z]{3,}", ours) if w not in ENTITY_STOP}
+    stems = {d.split(".")[0] for d in domains}
+    return bool(words & our_words) or any(w in st for w in words if len(w) >= 4 for st in stems)
+
+
+def pick_host(given, author, owner_name, show_title=""):
+    """The person who hosts the show. Feed author and owner fields often hold the company
+    or show name; prefer a field that looks like a person's name."""
+    if given and given.strip():
+        return given.strip(), ""
+    for cand in (author, owner_name):
+        cand = re.sub(r",\s*[A-Z][A-Za-z.]{1,6}(\s*,\s*[A-Z][A-Za-z.]{1,6})*$", "", (cand or "").strip())
+        parts = re.split(r"\s*(?:&|\band\b|\+|/|\|)\s*", cand)
+        if any(looks_like_person(p) for p in parts) and norm(cand) != norm(show_title):
+            # "Jim & Jane Doe" stays whole; "Jane Doe | Doe Law Group" keeps the person
+            if len(parts) > 1 and not COMPANY_WORDS.search(cand):
+                return cand, ""
+            return next(p for p in parts if looks_like_person(p)).strip(), ""
+    fallback = (owner_name or author or "").strip()
+    return "", (f"host not named in the feed (feed lists \"{fallback}\", a company or show name)"
+                if fallback else "host not named in the feed")
+
+
 def has_mx(domain, cache={}):
     if domain not in cache:
         r = get("https://dns.google/resolve", params={"name": domain, "type": "MX"})
@@ -674,9 +747,27 @@ def process(row, country="uk"):
                 feed_url, feed = alt["feed"], alt_feed
     out["feed"] = feed_url
     if not feed:
-        out["issues"].append("feed not found")
-        feed = {"title": "", "link": "", "author": "", "owner_name": "",
-                "owner_email": "", "latest_title": "", "latest_date": None,
+        code = get.last_status.get(feed_url) if feed_url else None
+        if code in (401, 403, 429, 503):
+            # The host's site refuses automated visits. Do not get round it: use what Apple
+            # publishes about the show (latest release date, artist) and say so.
+            out["issues"].append(f"feed refused the tool (HTTP {code}) at {feed_url}; "
+                                 "latest episode date taken from Apple; check the site by hand")
+        else:
+            out["issues"].append("feed not found")
+        latest = None
+        if apple and apple.get("release"):
+            try:
+                latest = datetime.fromisoformat(apple["release"].replace("Z", "+00:00"))
+            except ValueError:
+                latest = None
+        link = ""
+        if feed_url and code in (401, 403, 429, 503):
+            pu = urlparse(feed_url)
+            link = f"{pu.scheme}://{pu.netloc}/" if not is_hosting(feed_url) else ""
+        feed = {"title": (apple or {}).get("apple_name", ""), "link": link,
+                "author": (apple or {}).get("apple_artist", "") or "", "owner_name": "",
+                "owner_email": "", "latest_title": "", "latest_date": latest,
                 "episode_count": 0, "notes": ""}
 
     # activity
@@ -688,11 +779,15 @@ def process(row, country="uk"):
     else:
         out["active"] = None
     out["latest_title"] = feed["latest_title"]
-    out["host"] = row.get("host") or feed["owner_name"] or feed["author"]
+    out["host"], host_note = pick_host(row.get("host"), feed["author"], feed["owner_name"],
+                                       feed.get("title") or show)
+    if host_note:
+        out["issues"].append(host_note)
 
     # candidate emails
     cands = {}
     if feed["owner_email"] and not JUNK_EMAIL.search(feed["owner_email"]) \
+            and not PLACEHOLDER_EMAIL.search(feed["owner_email"]) \
             and not is_hosting_email(feed["owner_email"]):
         cands[feed["owner_email"]] = {"source": "rss_owner", "where": feed_url}
     for e in extract_emails(feed["notes"]):
@@ -731,8 +826,11 @@ def process(row, country="uk"):
                         for m in US_ENTITY_RE.findall(merged["text"])}, key=len)
         out["company"] = None
         # page text often runs into the name, so keep its last 5 words
+        names = [re.sub(r"^(?:and|the|by|of|from|at|&)\s+", "", " ".join(n.split()[-5:]), flags=re.I)
+                 for n in names]
+        names = list({n.lower(): n for n in reversed(names)}.values())[::-1]  # one per spelling
         out["us_entity"] = "; ".join(dict.fromkeys(
-            " ".join(n.split()[-5:]) for n in names[:3]))
+            [n for n in names if us_entity_belongs(n, show, feed, out["host"], seen_dom)][:3]))
         out["pecr"] = ("US: CAN-SPAM applies (truthful subject and sender, "
                        "postal address, working opt-out)")
         prof, how = None, ""

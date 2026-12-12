@@ -132,7 +132,8 @@ def looks_like_name(text):
            "neighborhoods", "schools", "school", "living", "relocating", "moving", "featured",
            "properties", "listing", "listings", "recent", "sales", "find", "search", "value",
            "free", "report", "contact", "info", "information", "resources", "links", "partners",
-           "lender", "lenders", "vendors", "careers", "join", "team", "agents", "staff", "office"}
+           "lender", "lenders", "vendors", "careers", "join", "team", "agents", "staff", "office",
+           "design", "matters", "blog", "insights", "spotlight", "community", "lifestyle"}
     return all(w[0].isupper() for w in words if w[0].isalpha()) and \
         not any(w.lower().strip(".,") in bad for w in words)
 
@@ -299,6 +300,47 @@ def statewide_lookup(state, name):
     return hits[0] if len(hits) == 1 else None  # still ambiguous: do not guess
 
 
+FIRM_STOP = {"realty", "real", "estate", "group", "inc", "llc", "properties", "homes", "the", "and",
+             "of", "corp", "company", "co", "pa", "international", "services", "brokers", "brokerage",
+             "llc.", "inc.", "lc", "pllc", "team", "partners", "associates", "referral",
+             "referrals", "network"}
+
+
+def _firm_core(name):
+    n = (name or "").lower().replace("&", " and ")
+    n = re.sub(r"\b([a-z])\.?\s+(?=[a-z]\b)", r"\1", n)   # "V I P" / "V.I.P." -> "vip"
+    n = re.sub(r"\b([a-z])\.(?=[a-z]\.)", r"\1", n).replace(".", " ")
+    return " ".join(w for w in re.findall(r"[a-z0-9]+", n) if w not in FIRM_STOP)
+
+
+def related_licenses(state, broker, brokerage_name=""):
+    """Other active brokerage licenses of the same firm: a branch office or second trading name
+    whose core name matches (same county in Florida). Agents are often licensed under those."""
+    try:
+        if state == "fl":
+            firms = fl_brokerages()
+            main = next((f for f in firms if f["license"] == str(broker)), None)
+            if not main:
+                return []
+            cores = {c for c in (_firm_core(main["name"]), _firm_core(main["dba"]),
+                                 _firm_core(brokerage_name)) if c}
+            out = [f for f in firms if f["license"] != main["license"] and f["county"] == main["county"]
+                   and ({_firm_core(f["name"]), _firm_core(f["dba"])} & cores)]
+            return [{"license": f["license"], "name": f["dba"] or f["name"],
+                     "agents": f["active_agents"]} for f in out][:5]
+        if state == "tx":
+            core = _firm_core(brokerage_name)
+            if not core:
+                return []
+            rows = find_brokerage("tx", core)
+            out = [r for r in rows if r["license"] != str(broker) and _firm_core(r["name"]) == core]
+            return [{"license": r["license"], "name": r["name"],
+                     "agents": len(tx_roster(r["license"]))} for r in out][:5]
+    except requests.RequestException:
+        return []
+    return []
+
+
 def roster_for(state, broker):
     if not (state and broker):
         return []
@@ -409,6 +451,23 @@ NOT_OWN_SITE = re.compile(r"\.(gov|edu|mil|org|us)$|(^|\.)(github\.com|github\.i
                           r"google\.com|calendar\.app\.google|app\.google|calendly\.com|"
                           r"linktr\.ee|youtu\.be)$|school|academy|university|college|church|"
                           r"ministr|chamber|association", re.I)
+# Listing media vendors (photos, video, 3D and virtual tours) host one page per listing,
+# e.g. view.homeprimemedia.com/...: never the agent's own website.
+MEDIA_VENDOR = re.compile(r"(^|\.)(homeprimemedia|matterport|aryeo|hdphotohub|cloudpano|kuula|"
+                          r"youriguide|iguide|tourfactory|virtualtourcafe|spotlighthometours|"
+                          r"vht|showingtime|listingvideos?|photography|realtourvision|"
+                          r"tourbuzz|zillow3d|my\.matterport|fotello|boxbrownie|"
+                          r"rela|relahq|snapshotmedia|vpix|pixvid)\.|"
+                          r"^(view|tour|tours|vt|unbranded|listing|listings|media|photos?)\.|"
+                          r"(media|tours?|photography|photos|visuals|imaging|3d)\.(com|net|co|io|us)$", re.I)
+# Profile pages of people who are not sales agents (title, mortgage, office staff).
+NON_AGENT_ROLE = re.compile(
+    r"\b(loan officer|mortgage (advisor|adviser|banker|broker|consultant|specialist|loan originator)|"
+    r"nmls\s*#?\s*\d|title (agent|officer|company|insurance|services|closer)|escrow (officer|agent)|"
+    r"closing (agent|coordinator|specialist)|settlement agent|transaction coordinator|"
+    r"office manager|operations manager|administrative assistant|executive assistant|"
+    r"marketing (director|coordinator|manager)|receptionist|bookkeeper|property manager|"
+    r"leasing (agent|consultant)|insurance agent)\b", re.I)
 DESIGNER_TEXT = re.compile(r"(website|site|web design|designed|developed|built|powered|hosted|"
                            r"marketing|seo)\s*(by|:)|design by|web design", re.I)
 
@@ -603,6 +662,16 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
         if not name:
             continue
         found, _ = emails_from_html(r.text)
+        # the role line under the name: title, mortgage and office staff are not sales agents
+        body = ps.get_text(" ", strip=True)
+        at = body.find(name)
+        near = body[at:at + 400] if at >= 0 else body[:600]
+        role = NON_AGENT_ROLE.search(near)
+        if role and not re.search(r"\b(realtor|sales associate|real estate (agent|advisor|professional)|"
+                                  r"broker associate|listing agent|buyer'?s agent)\b", near, re.I):
+            role = role.group(0)
+        else:
+            role = ""
         sites, social, social_urls = set(), set(), set()
         for a in ps.find_all("a", href=True):
             href = a["href"].strip()
@@ -617,7 +686,8 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
                 if dom in href.lower():
                     social.add(k)
                     social_urls.add((k, href.lower().split("?")[0].rstrip("/")))
-            if d in VENDOR_HOMES or any(x in href.lower() for x in NOT_SITES) or NOT_OWN_SITE.search(d):
+            if d in VENDOR_HOMES or any(x in href.lower() for x in NOT_SITES) or NOT_OWN_SITE.search(d) \
+                    or MEDIA_VENDOR.search(d):
                 continue
             ctx = a.get_text(" ", strip=True) + " " + (a.parent.get_text(" ", strip=True)[:120]
                                                          if a.parent else "")
@@ -627,14 +697,29 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
                 sites.add(f"https://{d}")
         key = p
         add(key, name=name, profile=p, emails=found, sites=sites, social=social)
+        if role:
+            agents[key]["non_agent_role"] = role
         agents[key].setdefault("social_urls", set()).update(social_urls)
 
     # 4. a team page that lists names with no links: keep names that match licensed agents
-    if roster_keys and sum(1 for a_ in agents.values() if looks_like_name(a_["name"])) < 2:
-        for tag in soup.find_all(["h2", "h3", "h4", "h5", "strong", "b", "p", "span", "li"]):
+    if sum(1 for a_ in agents.values() if looks_like_name(a_["name"])) < 2:
+        surnames = {k[1] for k in (roster_keys or ()) if len(k[1]) > 2}
+        listed = []
+        for tag in soup.find_all(["h2", "h3", "h4", "h5", "h6", "strong", "b", "p", "span", "li", "div"]):
+            if tag.find(["h2", "h3", "h4", "p", "li", "div"]):
+                continue  # only innermost text blocks
             t = tag.get_text(" ", strip=True)
-            if looks_like_name(t) and norm_name(t) in roster_keys:
-                add("name:" + t.lower(), name=t, profile=url)
+            if looks_like_name(t) and t not in listed:
+                listed.append(t)
+        matched = [t for t in listed if roster_keys and
+                   (norm_name(t) in roster_keys or norm_name(t)[1] in surnames)]
+        # With no license matches, a page of 4+ names is still a team list; license data is
+        # checked per name later and names licensed nowhere are dropped.
+        for t in (matched or (listed if len(listed) >= 4 else [])):
+            add("name:" + t.lower(), name=t, profile=url)
+        if listed and not matched and len(listed) >= 4:
+            issues.append(f"team page lists {len(listed)} names with no profile links or emails; "
+                          "kept only names found in license data")
 
     # an external link on 3+ profiles is the site's footer (a vendor or partner), not an agent's site
     site_counts = {}
@@ -813,7 +898,10 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
     elsewhere = None
     if not lic and state in ("fl", "tx"):
         elsewhere = statewide_lookup(state, agent["name"])
-    if best and signals and not professional:
+    if agent.get("non_agent_role"):
+        status = "Skip"
+        signals.insert(0, f"not a sales agent: profile says {agent['non_agent_role'].lower()}")
+    elif best and signals and not professional:
         status = "Ready after checks"
     elif professional:
         status = "Skip"
@@ -1065,6 +1153,9 @@ def main():
         print(json.dumps(check_site(a.url), indent=2))
     elif a.cmd == "crawl":
         roster = roster_for(a.state, a.broker) if a.broker else []
+        related = related_licenses(a.state, a.broker, a.brokerage_name) if a.broker else []
+        for rl in related:
+            roster += roster_for(a.state, rl["license"])
         idx = {norm_name(x["name"]): x for x in roster}
         agents, issues, page_text = crawl_brokerage(a.url, not a.no_render, set(idx) or None)
         # Does this site belong to the brokerage? Look for its name or its agents' surnames.
@@ -1137,6 +1228,16 @@ def main():
                                               and not r_["Email"])]
             rows = [r_ for r_ in rows if not (r_["License match"] == "not found in license data"
                                               and r_["Source"] in ("", a.url))]
+            # A page reached only because its link text or slug looked like a name (area guides,
+            # "Design Matters" blog pages) counts only when license data knows the person.
+            dropped = [r_["Agent"] for r_ in rows
+                       if r_["License match"] == "not found in license data"
+                       and not PROFILE_HINT.search(urlparse(r_["Source"]).path or "")
+                       and not PROFILE_QUERY.search(r_["Source"])]
+            rows = [r_ for r_ in rows if r_["Agent"] not in dropped]
+            if dropped:
+                issues.append("pages dropped as not agents (name-like title, not in license data, "
+                              "not under an agents path): " + ", ".join(dropped[:10]))
         rows.sort(key=lambda x: (x["Status"] != "Ready after checks", -x["Marketing fit count"],
                                  -x["Signal count"]))
         found = {norm_name(r_["Agent"]) for r_ in rows}
@@ -1144,6 +1245,8 @@ def main():
                    "with_email": sum(1 for r_ in rows if r_["Email"]),
                    "ready": sum(1 for r_ in rows if r_["Status"] == "Ready after checks"),
                    "licensed_agents": len(roster),
+                   "related_licenses": [f"{rl['name']} ({rl['license']}, {rl['agents']} agents)"
+                                        for rl in related],
                    "licensed_not_on_site": sorted(x["name"] for k, x in idx.items() if k not in found)[:50],
                    "issues": issues}
         write(rows, a.out)

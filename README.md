@@ -54,6 +54,15 @@ If an Apple link points to a feed that stopped publishing, the finder follows th
 `itunes:new-feed-url` or a newer feed with the same name, and says so in `issues`.
 Companies House rate limits (429, or 403 from the public website) are retried with pauses.
 
+Placeholder addresses left in website templates (`filler@godaddy.com`, `yourname@...`,
+`user@...`) are dropped. The `host` column holds a person's name only: when the feed's
+author and owner fields hold a company or show name, `host` is left blank and `issues` says
+"host not named in the feed". For US shows, `company_match` lists only LLC / Inc names that
+share a word with the show's domain, title, feed author or host, so vendors, clients and big
+firms named in privacy policies and footers are left out (blank means none matched).
+When a show's feed refuses the tool (HTTP 403, 401, 429 or 503), `issues` says so and the
+latest episode date comes from Apple Podcasts instead; the tool does not get round the refusal.
+
 ## Limits
 
 - Some sites refuse automated visits. They are listed under `issues` for a manual check;
@@ -90,6 +99,22 @@ agents licensed with a different brokerage. It writes `out.csv` and `out.json`, 
 per agent with a status, the signals found and a signal count, plus `out_summary.json`
 with licensed agents not found on the site. It flags parked domains, and never counts
 the brokerage's general inbox as an agent's email.
+
+More `crawl` rules:
+- Related licenses: in Florida and Texas, other active brokerage licenses of the same firm
+  (a branch office or second trading name with the same core name; same county in Florida)
+  are added to the license roster. `licensed_agents` in the summary is the total across them,
+  and `related_licenses` lists them.
+- Listing media vendors (view.homeprimemedia.com, Matterport, Aryeo, virtual tour and
+  photography sites) are never an agent's own website.
+- Profiles whose role line says loan officer, NMLS number, title, escrow, closing, office or
+  property management staff are logged as `Skip` with "not a sales agent" in Signals.
+- Pages reached only because their title or link looked like a name (area guides, blog pages
+  such as "Design Matters") are dropped unless the license data knows the person; the
+  summary's issues list what was dropped.
+- Team pages that list names with no links or emails: names are matched to the license data
+  by full name or surname; with no matches, a list of 4 or more names is checked name by name
+  against statewide license data, and names licensed nowhere are dropped.
 
 Small firms (up to 5 licensees, including one- and two-person brokerages): when the
 site has no agent roster, `crawl` treats the firm's own website as the agents' site,
