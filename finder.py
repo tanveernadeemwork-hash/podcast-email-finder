@@ -77,7 +77,9 @@ PLACEHOLDER_EMAIL = re.compile(
 ROLE_PREFIX = ("info", "hello", "contact", "enquiries", "enquiry", "admin",
                "office", "support", "team", "mail", "sales", "help", "studio",
                "podcast", "press", "media", "marketing", "accounts", "clients",
-               "recruitment", "general", "connect", "succeed")
+               "recruitment", "general", "connect", "succeed", "ops", "operations",
+               "booking", "bookings", "guests", "guest", "inquiries", "inquiry",
+               "partnerships", "sponsors", "sponsorship", "editor", "producer", "events")
 AVOID_LOCAL = re.compile(
     r"(support|legal|privacy|gdpr|dpo|dataprotection|data\.?protection|compliance|billing|"
     r"invoices?|accounts?payable|careers?|jobs|recruit(ing|ment)?|hr|abuse|webmaster|"
@@ -530,6 +532,7 @@ def match_company(site, hint_names):
     for num in sorted(site["co_numbers"]):
         prof = ch_profile(num)
         if prof:
+            site["matched_src"] = site.get("co_src", {}).get(num, "")
             return prof, f"number {num} on website"
     # Page text often runs into the name ("Follow us Acme Ltd"), so try the
     # name's last 6..2 words, longest first. Keep an inactive match only as
@@ -555,6 +558,7 @@ def match_company(site, hint_names):
                 continue
             prof = ch_profile(num)
             if prof and prof["status"] == "active":
+                site["matched_src"] = site.get("co_src", {}).get(raw, "")
                 return prof, f"name '{name}' on website"
             fallback = fallback or (prof, f"name '{name}' on website")
             break  # a longer name matched; shorter endings are less specific
@@ -630,6 +634,120 @@ def pick_host(given, author, owner_name, show_title=""):
                 if fallback else "host not named in the feed")
 
 
+def brand_words(*texts):
+    """Words of a show name or domain (4+ letters): an address built from them is the
+    show's or the firm's own, not a person's (theshowname@, show.name.here@)."""
+    out = set()
+    for t in texts:
+        for w in re.findall(r"[a-z]{3,}", (t or "").lower()):
+            if w not in {"the", "and", "with", "for", "your", "com", "net", "org", "www"}:
+                out.add(w)
+    return out
+
+
+BUSINESS_LOCAL = re.compile(r"enterprise|group|media|studio|consult|llc|holdings|ventures|"
+                            r"productions|solutions|services|agency|company|books|realty|"
+                            r"academy|podcast|radio|network")
+
+
+def is_brand_local(local, brand):
+    letters = re.sub(r"[^a-z]", "", local.lower())
+    if BUSINESS_LOCAL.search(letters):
+        return True
+    hits = [w for w in brand if len(w) >= 4 and w in letters]
+    return bool(hits) and (len("".join(hits)) * 2 >= len(letters) or len(hits) >= 2)
+
+
+def contact_first_name(email, host="", brand=()):
+    """First name of the person an address belongs to, when the address shows it:
+    the host's own address -> the host's first name; sam.lee@ / ana.g@ -> Sam / Ana.
+    Blank for shared inboxes (info@, podcast@) and for addresses that do not show a name."""
+    local = email.split("@")[0].lower()
+    if any(local == p or local.startswith(p + ".") for p in ROLE_PREFIX) or AVOID_LOCAL.match(local):
+        return ""
+    hw = re.findall(r"[A-Za-z]{2,}", re.sub(r"^(dr|mr|mrs|ms|mx|prof)\.?\s+", "", host or "",
+                                             flags=re.I)) if looks_like_person(host) else []
+    host_first = host_first_name(host or "")
+    if host_first and len(host_first) >= 3 and host_first.lower() in local:
+        return host_first
+    # j.doe@ / jdoe@ for Jane Doe: the host's initial and surname
+    if host_first and len(hw) >= 2 and len(hw[-1]) >= 3 and \
+            re.fullmatch(re.escape(host_first[0].lower()) + r"[._\-]?" + re.escape(hw[-1].lower()) + r"\d*",
+                         local):
+        return host_first
+    if is_brand_local(local, brand):
+        return ""
+    m = re.match(r"([a-z]{3,})[._\-]", local)
+    if m and m.group(1) not in {"the", "mrs", "miss", "team", "podcast", "show"} | set(brand):
+        return m.group(1).title()
+    return ""
+
+
+def host_first_name(host):
+    """'Dr. Jane Smith, CFP' -> 'Jane'. Blank unless the host is a person with a usable first
+    name (not an initial like 'L.', not a firm)."""
+    if not looks_like_person(host):
+        return ""
+    words = re.sub(r"^(dr|mr|mrs|ms|mx|prof)\.?\s+", "", host.strip(), flags=re.I).split()
+    first = words[0].strip(",") if words else ""
+    return first if len(re.sub(r"[^A-Za-z]", "", first)) >= 2 and not first.endswith(".") else ""
+
+
+def short_show_name(title):
+    """A show name short enough for an email: drop taglines after ':', ' - ', '|' and
+    ' with <host>', and bracketed parts. Unchanged when it is already short."""
+    t = re.sub(r"\s*[\(\[][^)\]]*[\)\]]", "", (title or "").strip())
+    t = re.sub(r"[®™©]", "", t).strip()
+    if len(t) <= 40:
+        return t
+    for sep in (r"\s*:\s+", r"\s+[-–—|]\s+", r"\s+\|\s*", r"\s+with\s+[A-Z]"):
+        head = re.split(sep, t, maxsplit=1)[0].strip()
+        if 3 <= len(head) < len(t) and len(head.split()) >= 1:
+            t = head
+            if len(t) <= 40:
+                break
+    return t
+
+
+US_STATES = {"AL": "Central", "AK": "Alaska", "AZ": "Mountain (no DST)", "AR": "Central",
+             "CA": "Pacific", "CO": "Mountain", "CT": "Eastern", "DE": "Eastern", "DC": "Eastern",
+             "FL": "Eastern", "GA": "Eastern", "HI": "Hawaii", "ID": "Mountain", "IL": "Central",
+             "IN": "Eastern", "IA": "Central", "KS": "Central", "KY": "Eastern", "LA": "Central",
+             "ME": "Eastern", "MD": "Eastern", "MA": "Eastern", "MI": "Eastern", "MN": "Central",
+             "MS": "Central", "MO": "Central", "MT": "Mountain", "NE": "Central", "NV": "Pacific",
+             "NH": "Eastern", "NJ": "Eastern", "NM": "Mountain", "NY": "Eastern", "NC": "Eastern",
+             "ND": "Central", "OH": "Eastern", "OK": "Central", "OR": "Pacific", "PA": "Eastern",
+             "RI": "Eastern", "SC": "Eastern", "SD": "Central", "TN": "Central", "TX": "Central",
+             "UT": "Mountain", "VT": "Eastern", "VA": "Eastern", "WA": "Pacific", "WV": "Eastern",
+             "WI": "Central", "WY": "Mountain"}
+# First three ZIP digits -> state, to confirm an address ("Austin, TX 78701") is real
+ZIP3 = [(5, 5, "NY"), (6, 9, "PR"), (10, 27, "MA"), (28, 29, "RI"), (30, 38, "NH"), (39, 49, "ME"),
+        (50, 59, "VT"), (60, 69, "CT"), (70, 89, "NJ"), (100, 149, "NY"), (150, 196, "PA"),
+        (197, 199, "DE"), (200, 205, "DC"), (206, 219, "MD"), (220, 246, "VA"), (247, 268, "WV"),
+        (270, 289, "NC"), (290, 299, "SC"), (300, 319, "GA"), (320, 349, "FL"), (350, 369, "AL"),
+        (370, 385, "TN"), (386, 397, "MS"), (398, 399, "GA"), (400, 427, "KY"), (430, 459, "OH"),
+        (460, 479, "IN"), (480, 499, "MI"), (500, 528, "IA"), (530, 549, "WI"), (550, 567, "MN"),
+        (569, 569, "DC"), (570, 577, "SD"), (580, 588, "ND"), (590, 599, "MT"), (600, 629, "IL"),
+        (630, 658, "MO"), (660, 679, "KS"), (680, 693, "NE"), (700, 715, "LA"), (716, 729, "AR"),
+        (730, 749, "OK"), (750, 799, "TX"), (800, 816, "CO"), (820, 831, "WY"), (832, 838, "ID"),
+        (840, 847, "UT"), (850, 865, "AZ"), (870, 884, "NM"), (885, 885, "TX"), (889, 898, "NV"),
+        (900, 961, "CA"), (967, 968, "HI"), (970, 979, "OR"), (980, 994, "WA"), (995, 999, "AK")]
+ADDRESS_RE = re.compile(r"\b([A-Z]{2}),?\s+(\d{5})(?:-\d{4})?\b")
+
+
+def us_state(text):
+    """The state of the business address on the site: 'City, ST 12345' where the ZIP code
+    belongs to that state. The most frequent one wins; blank when none is found."""
+    counts = {}
+    for st, z in ADDRESS_RE.findall(text or ""):
+        if st not in US_STATES:
+            continue
+        z3 = int(z[:3])
+        if any(lo <= z3 <= hi and zs == st for lo, hi, zs in ZIP3):
+            counts[st] = counts.get(st, 0) + 1
+    return max(counts, key=counts.get) if counts else ""
+
+
 def has_mx(domain, cache={}):
     if domain not in cache:
         r = get("https://dns.google/resolve", params={"name": domain, "type": "MX"})
@@ -637,8 +755,10 @@ def has_mx(domain, cache={}):
     return cache[domain]
 
 
-def rank_emails(cands, company_domains, host_names=()):
+def rank_emails(cands, company_domains, host_names=(), brand=()):
     host_parts = {p.lower() for h in host_names for p in re.findall(r"[A-Za-z]{3,}", h or "")}
+    person_parts = {p.lower() for h in host_names if looks_like_person(h)
+                    for p in re.findall(r"[A-Za-z]{3,}", h or "")}
     ranked = []
     for email, info in cands.items():
         local, dom = email.split("@", 1)
@@ -660,6 +780,13 @@ def rank_emails(cands, company_domains, host_names=()):
             score -= 2
         if dom in FREEMAIL:
             score -= 2
+        # A named address that is not the host's: a colleague at the same business
+        # (only when the host is a known person, and not for the show's or firm's own address)
+        colleague = bool(person_parts) and not is_role and not AVOID_LOCAL.match(local) and \
+            not any(p in local for p in host_parts) and len(re.sub(r"[^a-z]", "", local)) >= 2 \
+            and not is_brand_local(local, set(brand) | brand_words(dom.rsplit(".", 1)[0])) \
+            and not any(re.fullmatch(p[0] + r"[._\-]?" + p2 + r"\d*", local.lower())
+                        for p in person_parts for p2 in person_parts if p != p2)
         if info["source"] == "episode_notes" and dom not in company_domains:
             continue  # usually a guest's or sponsor's address, not the show's
         mx = has_mx(dom)
@@ -674,7 +801,10 @@ def rank_emails(cands, company_domains, host_names=()):
                                 "feed owner at a different domain from the show's site; may be a "
                                 "producer or network, confirm"
                                 if info["source"] == "rss_owner" and company_domains
-                                and dom not in company_domains and dom not in FREEMAIL else ""),
+                                and dom not in company_domains and dom not in FREEMAIL else
+                                "named address that is not the host's; may belong to a colleague, "
+                                "address the email to its owner or find the host's own"
+                                if colleague else ""),
                        "where": info["where"], "kind": "generic" if is_role else "named",
                        "freemail": dom in FREEMAIL, "mx": mx, "score": score})
     return sorted(ranked, key=lambda x: -x["score"])
@@ -697,6 +827,8 @@ def pecr_verdict(prof, how):
         return f"CHECK: company type {prof['type']}"
     if "unconfirmed" in how:
         return "CHECK: company matched by name only, confirm it runs the show"
+    if "not the show's own site" in how:
+        return "CHECK: company found on another firm's website (producer or network?), confirm it runs the show"
     return "OK: active corporate subscriber"
 
 
@@ -802,7 +934,7 @@ def process(row, country="uk"):
     if od and od not in FREEMAIL and not any(od.endswith(h) for h in HOSTING_DOMAINS):
         sites.append(f"https://{od}")
     merged = {"emails": {}, "co_numbers": set(), "co_names": set(),
-              "pages": [], "text": ""}
+              "pages": [], "text": "", "co_src": {}}
     by_domain = {}
     for s in sites:
         by_domain.setdefault(domain_of(s), []).append(s)
@@ -815,6 +947,8 @@ def process(row, country="uk"):
             cands.setdefault(e, {"source": "website", "where": where})
         for k in ("co_numbers", "co_names"):
             merged[k] |= crawl[k]
+            for item in crawl[k]:
+                merged["co_src"].setdefault(item, d)
         merged["pages"] += crawl["pages"]
         merged["text"] += crawl["text"]
     out["websites"] = sorted(seen_dom)
@@ -845,6 +979,15 @@ def process(row, country="uk"):
                              flags=re.I)]
         prof, how = match_company(merged, [n.strip() for n in show_names if n and n.strip()] +
                                   [d.split(".")[0] for d in seen_dom])
+    # The show's own domains come from its feed link or the given page. The feed owner's
+    # domain is crawled too, but it is not counted as the show's own: it is often the producer's.
+    show_dom = {domain_of(u) for u in (feed["link"], given_url)
+                if u and u.startswith("http") and not is_hosting(u)}
+    src = merged.get("matched_src", "")
+    if prof and src and show_dom and src not in show_dom:
+        # Company details found only on another firm's site (often the producer or network
+        # that owns the feed email), not on the show's own website.
+        how += f" (found on {src}, not the show's own site)"
     if country != "us":
         out["company"] = prof
         out["company_match"] = how
@@ -854,6 +997,9 @@ def process(row, country="uk"):
         if out["host_is_director"] and "unconfirmed" in how:
             how = how.replace("(unconfirmed)", "(host is a director)")
             out["company_match"] = how
+        if out["host_is_director"] and "not the show's own site" in how:
+            how = re.sub(r" \(found on [^)]*\)", " (host is a director)", how)
+            out["company_match"] = how
     if country != "us":
         out["pecr"] = pecr_verdict(prof, how)
 
@@ -861,14 +1007,19 @@ def process(row, country="uk"):
     if feed["owner_email"] and not has_mx(domain_of(feed["owner_email"])):
         out["issues"].append(
             f"feed email {feed['owner_email']} cannot receive mail (domain has no mail server)")
-    # The show's own domains come from its feed link or the given page. The feed owner's
-    # domain is crawled too, but it is not counted as the show's own: it is often the producer's.
-    show_dom = {domain_of(u) for u in (feed["link"], given_url)
-                if u and u.startswith("http") and not is_hosting(u)}
+    brand = brand_words(row.get("show") or "", feed.get("title") or "",
+                        *[d.rsplit(".", 1)[0] for d in (show_dom or set())])
     ranked = rank_emails(cands, show_dom or (seen_dom | ({od} if od else set())),
-                         [row.get("host") or "", feed["owner_name"]])
+                         [row.get("host") or "", feed["owner_name"]], brand)
     out["emails"] = ranked
     out["best_email"] = ranked[0]["email"] if ranked and ranked[0]["score"] > 0 else None
+    out["contact_first_name"] = contact_first_name(out["best_email"], out["host"], brand) \
+        if out["best_email"] else ""
+    out["freemail"] = bool(out["best_email"]) and out["best_email"].split("@")[1] in FREEMAIL
+    out["short_show"] = short_show_name(feed.get("title") or show)
+    if country == "us":
+        out["state"] = us_state(merged["text"] + " " + feed["notes"])
+        out["time_zone"] = US_STATES.get(out["state"], "")
 
     # hints for the human / Claude review
     blob = feed["notes"] + " " + merged["text"]
@@ -906,6 +1057,12 @@ def to_row(r):
         "days_since": r.get("days_since", ""),
         "latest_title": r.get("latest_title", ""),
         "host": r.get("host", ""),
+        "host_first_name": host_first_name(r.get("host") or ""),
+        "contact_first_name": r.get("contact_first_name", ""),
+        "freemail": "yes" if r.get("freemail") else "",
+        "short_show": r.get("short_show", ""),
+        "state": r.get("state", ""),
+        "time_zone": r.get("time_zone", ""),
         "company": f"{co.get('name')}, {co.get('number')}, {co.get('status')}" if co else "",
         "company_match": r.get("company_match", "") or r.get("us_entity", ""),
         "host_is_director": r.get("host_is_director") or "",

@@ -63,6 +63,28 @@ firms named in privacy policies and footers are left out (blank means none match
 When a show's feed refuses the tool (HTTP 403, 401, 429 or 503), `issues` says so and the
 latest episode date comes from Apple Podcasts instead; the tool does not get round the refusal.
 
+A named address that is not the host's (for example sam@ when the host is Alex) gets the
+`email_note` "may belong to a colleague": address the email to its owner or find the host's
+own. This is only checked when the host is a known person, and never for role addresses
+(info@, ops@, bookings@...) or addresses built from the show's or firm's name
+(theshowname@, show.name.here@, ...enterprises@).
+
+Extra columns for writing the email:
+- `host_first_name`: the host's first name, titles removed. Blank when the host is not a
+  person or only an initial is known ("J. Doe").
+- `contact_first_name`: the first name of whoever the best address belongs to: the host's
+  (also for initial + surname, jdoe@ for Jane Doe) or one shown in the address
+  (sam.lee@ -> Sam). Blank for shared inboxes and for addresses that do not show a name.
+- `freemail`: "yes" when the best address is Gmail, Outlook, Yahoo or similar.
+- `short_show`: the show name without taglines, brackets or ®, for use in a subject line.
+- `state` and `time_zone` (US): from postal addresses on the show's site (state plus a ZIP that
+  belongs to it). Blank when no address was found.
+
+Company evidence is tracked by the website it was found on. A company number or name found
+only on another firm's site (often the producer's or network's, reached through the feed
+owner's domain) makes `pecr` a `CHECK`, unless the host is a director. Evidence found on the
+show's own site counts whatever the company is called.
+
 ## Limits
 
 - Some sites refuse automated visits. They are listed under `issues` for a manual check;
@@ -117,6 +139,15 @@ More `crawl` rules:
 - Team pages that list names with no links or emails: names are matched to the license data
   by full name or surname; with no matches, a list of 4 or more names is checked name by name
   against statewide license data, and names licensed nowhere are dropped.
+- Name matching against license data ignores accents (Peña = PENA) and hyphens, tries each
+  part of a double or hyphenated surname (Garcia-Lopez, Perez Ruiz), two-word first names
+  (Jo Ann = JOANN), common nicknames (Bill = WILLIAM, Nate = NATHANIEL, Mike = MICHAEL) and middle
+  names on the license record (Ann Doe = DOE, JANE ANN). License match then says
+  "yes (name variant: ...)". In Texas, a name not found as typed is searched by each surname part.
+- Status "Find licence": the agent has an email and fits, but the license is not confirmed
+  (not found, surname only, or licensed with another firm). License match says which. When
+  one license on the roster shares an unusual first name, it is named as "possible: ..."
+  (often a surname change).
 
 Small firms (up to 5 licensees, including one- and two-person brokerages): when the
 site has no agent roster, `crawl` treats the firm's own website as the agents' site,

@@ -29,6 +29,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import date, datetime
 from urllib.parse import urljoin, urlparse
 
@@ -84,10 +85,16 @@ def render(url):
 
 # ------------------------------------------------------------------ names
 
+def _ascii(s):
+    """'Peña' -> 'pena', 'José' -> 'jose'."""
+    return unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode()
+
+
 def norm_name(name):
-    """'SMITH, JANE ANN' or 'Jane A. Smith' -> ('jane', 'smith')."""
-    name = re.sub(r"\b(jr|sr|ii|iii|iv|pa|p\.a\.|realtor|broker|cips|gri|abr|crs)\b\.?",
-                  " ", (name or "").lower())
+    """'SMITH, JANE ANN' or 'Jane A. Smith' -> ('jane', 'smith'). Accents are dropped and
+    hyphens and apostrophes removed the same way on both sides ('Garcia-Lopez' -> 'garcialopez')."""
+    name = re.sub(r"\b(jr|sr|ii|iii|iv|pa|p\.a\.|llc|realtor|broker|cips|gri|abr|crs)\b\.?",
+                  " ", _ascii(name).lower())
     if "," in name:
         last, first = name.split(",", 1)
         parts = first.split()
@@ -96,7 +103,95 @@ def norm_name(name):
     parts = [p for p in parts if p]
     if len(parts) < 2:
         return ("", "")
-    return (parts[0], parts[-1].replace("'", ""))
+    return (parts[0], re.sub(r"[^a-z]", "", parts[-1]))
+
+
+# Common English nicknames -> one canonical first name, so "Bill Doe" matches "DOE, WILLIAM".
+_NICK_GROUPS = [
+    "william bill billy will willie liam", "robert bob bobby rob robbie bert", "richard rick ricky rich dick",
+    "james jim jimmy jamie", "john jack johnny jon", "joseph joe joey", "thomas tom tommy",
+    "michael mike mikey mick miguel", "christopher chris kit topher", "nicholas nick nicky",
+    "anthony tony", "daniel dan danny", "david dave davey", "edward ed eddie ted ned",
+    "charles charlie chuck chas", "steven stephen steve stevie", "matthew matt matty",
+    "andrew andy drew", "benjamin ben benny", "jonathan jon jonny", "gregory greg",
+    "jeffrey jeff geoffrey", "timothy tim timmy", "kenneth ken kenny", "ronald ron ronnie",
+    "donald don donnie", "lawrence larry laurence", "gerald gerry jerry", "patrick pat paddy",
+    "samuel sam sammy", "alexander alex al xander", "zachary zach zack", "jacob jake",
+    "frederick fred freddie", "raymond ray", "douglas doug", "phillip philip phil",
+    "katherine kathy kate katie kat katy kathryn catherine cathy kathleen kitty",
+    "elizabeth liz lizzie beth betty betsy eliza libby lisa", "margaret maggie meg peggy marge",
+    "jennifer jen jenny jenn", "rebecca becky becca", "susan sue susie suzanne",
+    "patricia pat patty trish tricia", "deborah debbie deb debra", "christine chris chrissy christina tina",
+    "victoria vicky tori", "alexandra alex alexis lexi", "samantha sam", "jessica jess jessie",
+    "kimberly kim", "cynthia cindy", "pamela pam", "barbara barb barbie", "theresa terry tess teresa",
+    "abigail abby", "dorothy dot dottie", "judith judy", "melissa missy mel", "stephanie steph",
+    "angela angie", "carolyn carol carrie caroline", "valerie val", "jacqueline jackie",
+    "josephine jo josie", "joann jo joanne joanna", "frances fran frannie", "virginia ginny",
+    "nicole nikki nicki", "jose pepe", "nathaniel nate nat", "nathan nate", "laura laurie lori", "francisco frank paco", "guillermo memo", "eduardo eddie lalo",
+]
+NICKNAMES = {}
+for _grp in _NICK_GROUPS:
+    _words = _grp.split()
+    for _w in _words:
+        NICKNAMES.setdefault(_w, set()).update(_words)
+
+
+def name_keys(name):
+    """Every (first, last) a person may be filed under: the first name or its nicknames, a
+    two-word first name joined ('Jo Ann' -> 'joann'), and each part of a double or hyphenated
+    surname ('Perez Ruiz', 'Garcia-Lopez')."""
+    raw = re.sub(r"\b(jr|sr|ii|iii|iv|pa|p\.a\.|llc|realtor|broker|cips|gri|abr|crs)\b\.?", " ",
+                 _ascii(name).lower())
+    if "," in raw:
+        last_part, first_part = raw.split(",", 1)
+    else:
+        words = raw.split()
+        if len(words) < 2:
+            return set()
+        # 'Ana Perez Ruiz': the surname may be one or two words
+        first_part, last_part = " ".join(words[:-1]), words[-1]
+        if len(words) >= 3:
+            first_part, last_part = words[0] + " " + " ".join(words[1:-2]), " ".join(words[-2:])
+    fw = [re.sub(r"[^a-z]", "", w) for w in first_part.split()]
+    fw = [w for w in fw if w]
+    lw = [re.sub(r"[^a-z]", "", w) for w in re.split(r"[\s\-]+", last_part)]
+    lw = [w for w in lw if len(w) > 1]
+    if not fw or not lw:
+        return set()
+    firsts = {fw[0]} | ({fw[0] + fw[1]} if len(fw) > 1 else set())
+    if "," in raw:
+        # an official record ('DOE, JANE ANN'): the person may go by a middle name
+        firsts |= {w for w in fw[1:] if len(w) > 2}
+    for f in list(firsts):
+        firsts |= NICKNAMES.get(f, set())
+    lasts = {"".join(lw)} | set(lw)
+    return {(f, l) for f in firsts for l in lasts}
+
+
+def narrow_hits(name, hits):
+    """Several people share a name key: prefer the same full surname, then the same first name."""
+    if len(hits) <= 1:
+        return hits
+    f0, l0 = norm_name(name)
+    for test in (lambda h: norm_name(h["name"]) == (f0, l0),
+                 lambda h: norm_name(h["name"])[1] == l0,
+                 lambda h: norm_name(h["name"])[0] == f0):
+        narrowed = [h for h in hits if test(h)]
+        if len(narrowed) == 1:
+            return narrowed
+        if narrowed:
+            hits = narrowed
+    return hits
+
+
+def match_by_keys(name, records):
+    """The one record (dicts with a 'name') that shares a name key with `name`; None if none
+    or several match."""
+    keys = name_keys(name)
+    if not keys:
+        return None
+    hits = narrow_hits(name, [r for r in records if keys & name_keys(r["name"])])
+    return hits[0] if len(hits) == 1 else None
 
 
 def looks_like_name(text):
@@ -275,19 +370,40 @@ def statewide_lookup(state, name):
                         {"name": r[2].strip(), "license": r[19].strip() or r[13],
                          "first_licensed": r[16].strip(), "brokerage": r[21].strip()})
         hits = _fl_index.get(key, [])
+        if not hits:
+            cands = []
+            for f, l in name_keys(name):
+                for k2 in ((f, l),):
+                    cands += _fl_index.get(k2, [])
+            uniq = {c["license"]: c for c in cands}
+            hits = [c for c in uniq.values() if name_keys(name) & name_keys(c["name"])]
     elif state == "tx":
         first, last = key
         try:
             rows = tx_query(**{"$where": f"upper(first_name)='{first.upper()}' AND "
                                          f"upper(last_name)='{last.upper()}' AND status='Active'",
                                "$limit": 5})
+            if not rows:
+                # nickname, accent, hyphen or double surname: fetch by each surname, match in Python
+                keys = name_keys(name)
+                lasts = sorted({l for _, l in keys if len(l) >= 3}, key=len)[:3]
+                firsts = ",".join(sorted({f"'{f.upper()}'" for f, _ in keys}))
+                for l in lasts:
+                    more = tx_query(**{"$where": f"upper(last_name) like '%{l.upper()}%' AND "
+                                                 f"upper(first_name) in ({firsts}) AND status='Active'",
+                                       "$limit": 50})
+                    rows += [r for r in more if name_keys(name) &
+                             name_keys(f"{r.get('first_name', '')} {r.get('last_name', '')}")]
+                rows = list({r.get("license_number"): r for r in rows}.values())
         except requests.RequestException:
             rows = []
-        hits = [{"name": r.get("full_name", ""), "license": r.get("license_number", ""),
+        hits = [{"name": f"{r.get('last_name', '')}, {r.get('first_name', '')}" if r.get("last_name")
+                 else r.get("full_name", ""), "license": r.get("license_number", ""),
                  "first_licensed": r.get("original_license_date", ""),
                  "brokerage": r.get("related_license_full_name", "")} for r in rows]
     else:
         return None
+    hits = narrow_hits(name, hits)
     if len(hits) > 1:
         # narrow by middle initial when the site shows one ("Jose M. Alonso")
         words = [w.strip(".").lower() for w in name.split()]
@@ -359,7 +475,7 @@ def years_since(datestr):
 
 # ------------------------------------------------------------------ site checks
 
-PLATFORMS = [  # (label, fingerprints in page HTML) — most specific first
+PLATFORMS = [  # (label, fingerprints in page HTML): most specific first
     ("kvCORE / BoldTrail", ("kvcore", "boldtrail", "insiderealestate", "kunversion")),
     ("Lofty", ("lofty.com", "chime.me", "chimeinc")),
     ("Sierra Interactive", ("sierrainteractive", "sierra interactive", "siteprotect")),
@@ -895,6 +1011,10 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
 
     lic = roster_idx.get(norm_name(agent["name"]))
     nickname_match = False
+    variant_match = False
+    if not lic and roster_idx:
+        lic = match_by_keys(agent["name"], list(roster_idx.values()))
+        variant_match = bool(lic)
     if not lic and roster_idx:
         first, last = norm_name(agent["name"])
         same_last = [v for (f, l), v in roster_idx.items() if l == last and last]
@@ -911,9 +1031,20 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
             re.search(r"mortgage|lending|loans?\b|title|escrow|closing|insurance", best.split("@")[1]):
         agent["non_agent_role"] = (f"email at {best.split('@')[1]}, a mortgage, title or insurance "
                                    "firm, and not in license data")
+    licence_ok = bool(lic) and not nickname_match
+    # not found: one licence on the roster with the same first name may be a surname change
+    possible = ""
+    if not lic and not elsewhere and roster_idx:
+        f0 = norm_name(agent["name"])[0]
+        same_first = [v for (f, l), v in roster_idx.items() if f == f0 and len(f0) > 2]
+        if len(same_first) == 1:
+            possible = f" (possible: {same_first[0]['name']}, same first name, other surname)"
     if agent.get("non_agent_role"):
         status = "Skip"
         signals.insert(0, f"not a sales agent: profile says {agent['non_agent_role'].lower()}")
+    elif best and signals and not professional and roster_idx and not licence_ok:
+        # an email, but the licence is not confirmed (not found, surname only, or another firm)
+        status = "Find licence"
     elif best and signals and not professional:
         status = "Ready after checks"
     elif professional:
@@ -949,9 +1080,11 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
         "Lead for": lead_for,
         "Website opening line": web_line,
         "License match": ("yes (same surname, confirm first name: " + lic["name"] + ")"
-                          if lic and nickname_match else "yes" if lic else
+                          if lic and nickname_match else
+                          "yes (name variant: " + lic["name"] + ")" if lic and variant_match else
+                          "yes" if lic else
                           f"licensed with {elsewhere['brokerage'] or 'no current brokerage'}" if elsewhere else
-                          "no roster given" if not roster_idx else "not found in license data"),
+                          "no roster given" if not roster_idx else "not found in license data" + possible),
         "Dead emails": "; ".join(dead),
     }
 
