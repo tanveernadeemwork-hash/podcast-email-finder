@@ -29,6 +29,7 @@ import re
 import subprocess
 import sys
 import time
+import copy
 import unicodedata
 from datetime import date, datetime
 from urllib.parse import urljoin, urlparse
@@ -66,11 +67,16 @@ def fetch(url):
             r = session.get(u, timeout=TIMEOUT, allow_redirects=True)
         except requests.RequestException:
             continue
+        _last_status[url] = r.status_code
         if r.status_code == 200:
             return r
         if r.status_code in (401, 403, 404, 410, 429):
             return None
     return None
+
+
+_last_status = {}
+REFUSED = (401, 403, 429, 503)
 
 
 def render(url):
@@ -120,7 +126,7 @@ _NICK_GROUPS = [
     "frederick fred freddie", "raymond ray", "douglas doug", "phillip philip phil",
     "katherine kathy kate katie kat katy kathryn catherine cathy kathleen kitty",
     "elizabeth liz lizzie beth betty betsy eliza libby lisa", "margaret maggie meg peggy marge",
-    "jennifer jen jenny jenn", "rebecca becky becca", "susan sue susie suzanne",
+    "jennifer jen jenny jenn", "rebecca becky becca", "susan sue susie susi suzanne",
     "patricia pat patty trish tricia", "deborah debbie deb debra", "christine chris chrissy christina tina",
     "victoria vicky tori", "alexandra alex alexis lexi", "samantha sam", "jessica jess jessie",
     "kimberly kim", "cynthia cindy", "pamela pam", "barbara barb barbie", "theresa terry tess teresa",
@@ -544,19 +550,34 @@ ROLE_LOCALS = {"info", "sales", "office", "admin", "team", "hello", "contact", "
                "billing", "accounting", "closing", "closings", "transactions", "hr", "web", "news"}
 
 
-def address_is_theirs(local, first, last):
+def quoted_nicks(name):
+    """Kai "TJ" Doe -> {'tj'}: the name a person goes by, shown in quotes or brackets."""
+    quoted = {re.sub(r"[^a-z]", "", m.lower()) for m in
+              re.findall(r"[\"\u201c\u201d'(]([A-Za-z][A-Za-z .]{0,14})[\"\u201c\u201d')]", name or "")}
+    # a short middle word written like a name ('Kai Tj Doe', 'Ana JR Lee'), not an initial
+    words = re.sub(r"[\"\u201c\u201d'()]", " ", name or "").split()
+    middle = {w.lower() for w in words[1:-1] if 2 <= len(w.rstrip(".")) <= 6 and not w.endswith(".")
+              and w.isalpha()} if len(words) >= 3 else set()
+    return (quoted | middle) - {""}
+
+
+def address_is_theirs(local, first, last, nicks=()):
     """'' if the address does not point to this agent; 'name' when it carries their first
-    or last name; 'short' for initials (wg@) or a short form of the first name (kat@, susi@)."""
+    or last name, or the name they go by in quotes (tj@ for Kai "TJ" Doe); 'short' for
+    initials (wg@) or a short form of the first name (kat@ for Katherine; a known nickname).
+    josh@ is not a short form of Jose."""
     local = local.lower()
+    letters = re.sub(r"[^a-z]", "", local)
     if (last and len(last) > 2 and last in local) or (first and len(first) > 2 and first in local):
         return "name"
-    letters = re.sub(r"[^a-z]", "", local)
+    if any(n and (letters == n or re.match(re.escape(n) + r"[._-]", local)) for n in nicks):
+        return "name"
     if letters in ROLE_LOCALS:
         return ""
     if first and last and letters == first[0] + last[0]:
         return "short"
-    if first and len(letters) >= 3 and letters == local and len(letters) <= len(first) + 1 \
-            and letters[:3] == first[:3]:
+    if first and len(letters) >= 3 and letters == local and \
+            (first.startswith(letters) or letters in NICKNAMES.get(first, ())):
         return "short"
     return ""
 
@@ -604,8 +625,11 @@ def check_site(url):
     if r:
         html, final_url = r.text, r.url
     else:
-        html, final_url = render(url), url  # some sites refuse plain requests but load in a browser
-        if not html or len(html) < 500:
+        if _last_status.get(url) in REFUSED:
+            out["refused"] = True  # the site refused the tool: respected, not retried in a browser
+            return out
+        html, final_url = render(url), url  # not reached by a plain request (network, redirects)
+        if not html or len(html) < 500 or is_challenge(html):
             return out
         out["rendered"] = True
     if is_parked(html):
@@ -677,9 +701,22 @@ def is_parked(html):
 def page_html(url, use_render):
     r = fetch(url)
     html = r.text if r else None
+    if not html and _last_status.get(url) in REFUSED:
+        return None  # the site refused the tool: respect it, never retry with a browser
     if use_render and (not html or len(re.findall(r"mailto:|/agents?/", html, re.I)) < 3):
         html = render(url) or html
+    if html and is_challenge(html):
+        _last_status[url] = 403
+        return None
     return html
+
+
+def is_challenge(html):
+    """A bot check (Cloudflare 'Just a moment...', captcha) instead of the page."""
+    head = (html or "")[:6000].lower()
+    return len(html) < 60000 and bool(re.search(
+        r"just a moment\.\.\.|attention required! \| cloudflare|cf-chl-|challenge-platform|"
+        r"verify you are human|checking your browser|captcha-delivery|px-captcha", head))
 
 
 def card_name(el):
@@ -701,7 +738,9 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
     issues = []
     html = page_html(url, use_render)
     if not html:
-        return {}, [f"roster page refused or down: {url}"], ""
+        code = _last_status.get(url)
+        return {}, [f"roster page refused the tool (HTTP {code} or a bot check): {url}"
+                    if code in REFUSED else f"roster page refused or down: {url}"], ""
     if is_parked(html):
         return {}, [f"parked domain, not the brokerage's site: {url}"], ""
     if is_denied(html):
@@ -779,9 +818,16 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
             continue
         found, _ = emails_from_html(r.text)
         # the role line under the name: title, mortgage and office staff are not sales agents
-        body = ps.get_text(" ", strip=True)
+        # (menus, header and footer removed: a "Title Services" menu link is not their role)
+        pc = copy.copy(ps)
+        for t in pc.find_all(["nav", "header", "footer", "script", "style"]):
+            t.decompose()
+        for t in pc.find_all(attrs={"class": re.compile(r"(^|[-_])(menu|nav|navbar|navigation|footer)([-_]|$)",
+                                                        re.I)}):
+            t.decompose()
+        body = pc.get_text(" ", strip=True)
         at = body.find(name)
-        near = body[at:at + 400] if at >= 0 else body[:600]
+        near = body[at:at + 400] if at >= 0 else ""
         role = NON_AGENT_ROLE.search(near)
         if role and not re.search(r"\b(realtor|sales associate|real estate (agent|advisor|professional)|"
                                   r"broker associate|listing agent|buyer'?s agent)\b", near, re.I):
@@ -817,6 +863,14 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
             agents[key]["non_agent_role"] = role
         agents[key].setdefault("social_urls", set()).update(social_urls)
 
+    # A role line found on most profiles is the site's (a menu or banner), not each person's
+    roles = [a.get("non_agent_role") for a in agents.values() if a.get("non_agent_role")]
+    if len(roles) >= 3 and len(roles) * 2 > len(agents):
+        common = max(set(roles), key=roles.count)
+        if roles.count(common) * 2 > len(agents):
+            for a in agents.values():
+                if a.get("non_agent_role") == common:
+                    a.pop("non_agent_role")
     # 4. a team page that lists names with no links: keep names that match licensed agents
     def credible(a_):
         # a real agent entry: an email, an /agents/-style profile, or a licensed name;
@@ -862,6 +916,28 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
             mine = {k for (k, u) in a_["social_urls"] if url_counts[(k, u)] < 3}
             a_["social"] = mine
 
+    # The homepage often shows agent cards with their own addresses (the roster page may
+    # not). An address goes to the one agent whose name it carries, if they have none yet.
+    home = f"{urlparse(url).scheme}://{urlparse(url).netloc}/"
+    if home.rstrip("/") != url.rstrip("/") and agents:
+        home_html = page_html(home, use_render) or ""
+        home_emails, _ = emails_from_html(home_html) if home_html else (set(), None)
+        seen_on = {}
+        for a_ in agents.values():
+            for e in a_["emails"]:
+                seen_on[e] = seen_on.get(e, 0) + 1
+        for e in home_emails:
+            if any(e in a_["emails"] for a_ in agents.values()):
+                continue
+            owners = [a_ for a_ in agents.values()
+                      if address_is_theirs(e.split("@")[0], *norm_name(a_["name"]),
+                                           quoted_nicks(a_["name"])) == "name"]
+            # (an address on 3 or more profiles is the office's, not theirs)
+            o = owners[0] if len(owners) == 1 else None
+            if o and not any(seen_on.get(x, 0) < 3 and address_is_theirs(
+                    x.split("@")[0], *norm_name(o["name"]), quoted_nicks(o["name"])) == "name"
+                    for x in o["emails"]):
+                o["emails"].add(e)
     # merge mailto-only cards into profiles with the same name
     by_name = {}
     for k, a in list(agents.items()):
@@ -882,10 +958,17 @@ def crawl_brokerage(url, use_render=True, roster_keys=None):
         for e in a_["emails"]:
             counts[e] = counts.get(e, 0) + 1
     shared = {e for e, n in counts.items() if n >= 3}
+    named = {}  # shared address -> does any agent's name appear in it?
+    for a_ in agents.values():
+        f_, l_ = norm_name(a_["name"])
+        for e in a_["emails"] & shared:
+            if address_is_theirs(e.split("@")[0], f_, l_, quoted_nicks(a_["name"])) == "name":
+                named[e] = True
     for a_ in agents.values():
         first, last = norm_name(a_["name"])
         for e in list(a_["emails"] & shared):
-            if not address_is_theirs(e.split("@")[0], first, last):
+            how = address_is_theirs(e.split("@")[0], first, last, quoted_nicks(a_["name"]))
+            if not how or (how == "short" and named.get(e)):
                 a_["emails"].discard(e)
     if shared:
         issues.append("site-wide address(es) on most profiles kept only for the agent they name: "
@@ -907,7 +990,7 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
             return True  # own domain or free-mail address
         # at the brokerage's domain, only count an address that carries the agent's name
         # (or their initials or a short form of the first name, such as kat@ for Katherine)
-        return bool(address_is_theirs(local, first, last))
+        return bool(address_is_theirs(local, first, last, quoted_nicks(agent["name"])))
     emails = sorted(e for e in agent["emails"]
                     if personal(e) and has_mx(e.split("@")[1]))
     dead = sorted(set(agent["emails"]) - set(emails))
@@ -962,7 +1045,12 @@ def assess(agent, roster_idx, brokerage_dom, state=""):
     own_site = "No" if not agent["sites"] else ("Yes" if s0 else "Broken")
     if own_site == "Yes" and s0.get("parked"):
         own_site = "Broken"
-    idx = ("Yes" if s0["idx"] else "No") if s0 else ("No" if own_site != "Yes" else "Not checked")
+    if own_site == "Broken" and any(c.get("refused") for c in site_checks):
+        # the site refused the tool; it may well work for people, so do not call it broken
+        own_site = "Not checked"
+        signals.append("own website refused the tool, check it by hand")
+    idx = ("Yes" if s0["idx"] else "No") if s0 else \
+        ("Not checked" if own_site in ("Yes", "Not checked") else "No")
     newsletter = ("Yes" if s0["newsletter"] else "No") if s0 else "No"
     lead_form = ("Yes" if (s0["lead_forms"] or (s0["platform"] in CRM_PLATFORMS)) else "No") if s0 else "No"
     site_dom = domain_of(s0["url"]) if s0 else ""
@@ -1184,7 +1272,9 @@ def recheck_profile(arg):
     out = {"url": url, "agent": name, "read": False, "emails": [], "other_emails": [],
            "own_sites": [], "note": ""}
     r = fetch(url)
-    html = r.text if r else render(url)
+    html = r.text if r else (None if _last_status.get(url) in REFUSED else render(url))
+    if html and is_challenge(html):
+        html = None
     if not html:
         out["note"] = "refused or down"
         return out
@@ -1196,10 +1286,11 @@ def recheck_profile(arg):
     live = sorted(e for e in found if has_mx(e.split("@")[1]))
 
     def theirs(e):
-        return bool(address_is_theirs(e.split("@")[0], first, last))
+        return bool(address_is_theirs(e.split("@")[0], first, last, quoted_nicks(name)))
     out["emails"] = [e for e in live if theirs(e)]
     out["other_emails"] = [e for e in live if not theirs(e)]
-    shorts = [e for e in out["emails"] if address_is_theirs(e.split("@")[0], first, last) == "short"]
+    shorts = [e for e in out["emails"]
+              if address_is_theirs(e.split("@")[0], first, last, quoted_nicks(name)) == "short"]
     if shorts:
         out["note"] = ("short address matched by initials or first-name form, confirm it is theirs: "
                        + ", ".join(shorts))

@@ -81,7 +81,7 @@ ROLE_PREFIX = ("info", "hello", "contact", "enquiries", "enquiry", "admin",
                "booking", "bookings", "guests", "guest", "inquiries", "inquiry",
                "partnerships", "sponsors", "sponsorship", "editor", "producer", "events")
 AVOID_LOCAL = re.compile(
-    r"(support|legal|privacy|gdpr|dpo|dataprotection|data\.?protection|compliance|billing|"
+    r"(support|legal|privacy|finance|payroll|purchasing|procurement|orders|gdpr|dpo|dataprotection|data\.?protection|compliance|billing|"
     r"invoices?|accounts?payable|careers?|jobs|recruit(ing|ment)?|hr|abuse|webmaster|"
     r"unsubscribe|bounce|postmaster|noreply|security|copyright|dmca|orders?|returns)([._-]|$)", re.I)
 # Production companies, studios and networks that publish their own address in shows they make
@@ -158,6 +158,45 @@ def domain_of(url_or_email):
     s = url_or_email.split("@")[-1] if "@" in url_or_email and "//" not in url_or_email else urlparse(url_or_email).netloc
     s = s.lower().split(":")[0]
     return s[4:] if s.startswith("www.") else s
+
+
+NOT_SHOW_SITE = ("youtu.be", "amzn.to", "amazon.com", "amazon.co.uk", "bit.ly", "tinyurl.com",
+                 "wikipedia.org", "gov.uk", "nhs.uk", "bbc.co.uk", "zoom.us", "pootle.app",
+                 "podtrac.com", "chrt.fm", "pdst.fm", "mgln.ai", "goo.gl", "forms.gle",
+                 "threads.net", "wa.me", "ow.ly", "lnkd.in", "github.com", "wordpress.com")
+
+
+def registered_domain(d):
+    """shop.example.co.uk -> example.co.uk; training.example.com -> example.com."""
+    parts = d.split(".")
+    n = 3 if len(parts) >= 3 and parts[-2] in ("co", "org", "ac", "gov", "ltd", "plc", "me", "com", "net") \
+        and len(parts[-1]) == 2 else 2
+    return ".".join(parts[-n:])
+
+
+def site_from_notes(notes, names=()):
+    """The firm's own website when the feed links only to its hosting platform: the domain
+    the episode notes link to most (subdomains counted together). Taken when it shares a word
+    with the show, author or owner, or when no other site is linked even half as often
+    (guests' sites are usually linked once each)."""
+    counts = {}
+    for u in re.findall(r"https?://[^\s\"'<>)\]]+", notes or ""):
+        d = domain_of(u)
+        if not d or is_hosting(u) or any(d == x or d.endswith("." + x) for x in NOT_SHOW_SITE):
+            continue
+        r = registered_domain(d)
+        counts[r] = counts.get(r, 0) + 1
+    if not counts:
+        return ""
+    ranked = sorted(counts.items(), key=lambda kv: -kv[1])
+    top, n = ranked[0]
+    second = ranked[1][1] if len(ranked) > 1 else 0
+    label = re.sub(r"[^a-z]", "", top.split(".")[0])
+    words = {w for t in names for w in re.findall(r"[a-z]{4,}", (t or "").lower())
+             if w not in {"podcast", "show", "with", "from", "limited", "solicitors"}}
+    if any(w in label for w in words) or (n >= 2 and second * 2 <= n):
+        return "https://" + top
+    return ""
 
 
 def is_hosting(url):
@@ -583,7 +622,10 @@ COMPANY_WORDS = re.compile(
     r"group|partners|associates|advisors|advisers|financial|wealth|law|legal|firm|realty|"
     r"consulting|solutions|services|agency|media|studios?|productions?|network|podcasts?|show|"
     r"radio|team|enterprises?|holdings|capital|management|marketing|academy|institute|"
-    r"foundation|club|hq|official|the)\b", re.I)
+    r"foundation|club|hq|official|the|solicitors|accountants|accountancy|recruitment|dental|"
+    r"clinic|estates?|properties|property|lettings|homes|international|uk|global|trust|"
+    r"council|university|college|school|charity|centre|center|systems|technologies|tech|"
+    r"digital|labs?|works|collective|hub|insights|training|coaching)\b", re.I)
 
 
 def looks_like_person(name):
@@ -593,6 +635,8 @@ def looks_like_person(name):
     words = re.findall(r"[A-Za-z][A-Za-z'.\-]*", n)
     if not 2 <= len(words) <= 4 or COMPANY_WORDS.search(n) or re.search(r"[&@/|:0-9]", n):
         return False
+    if re.search(r"'s\b|\u2019s\b", n) or words[0].lower().rstrip(".") in ("st", "saint", "mr", "mrs", "ms"):
+        return False  # "Raven's Nest", "St Helens Chamber"
     return all(w[0].isupper() for w in words if len(w) > 2)
 
 
@@ -616,7 +660,7 @@ def us_entity_belongs(name, show, feed, host, domains):
     return bool(words & our_words) or any(w in st for w in words if len(w) >= 4 for st in stems)
 
 
-def pick_host(given, author, owner_name, show_title=""):
+def pick_host(given, author, owner_name, show_title="", owner_email=""):
     """The person who hosts the show. Feed author and owner fields often hold the company
     or show name; prefer a field that looks like a person's name."""
     if given and given.strip():
@@ -624,7 +668,18 @@ def pick_host(given, author, owner_name, show_title=""):
     for cand in (author, owner_name):
         cand = re.sub(r",\s*[A-Z][A-Za-z.]{1,6}(\s*,\s*[A-Z][A-Za-z.]{1,6})*$", "", (cand or "").strip())
         parts = re.split(r"\s*(?:&|\band\b|\+|/|\|)\s*", cand)
-        if any(looks_like_person(p) for p in parts) and norm(cand) != norm(show_title):
+        # a name that is part of the show title ("Acme Training" of "Acme Training
+        # Podcast") is the firm's or the show's, not the host's
+        in_title = bool(norm(cand)) and norm(cand) in norm(show_title)
+        if in_title:
+            # kept only with support: the owner's address uses the name (jane.doe@), or the
+            # title says "Name's ..." or "... with Name"
+            local = (owner_email or "").split("@")[0].lower()
+            words = [w.lower() for w in re.findall(r"[A-Za-z]{3,}", cand)]
+            in_title = not (any(w in local for w in words) or
+                            re.search(re.escape(cand) + r"['\u2019]s\b|\bwith\s+" + re.escape(cand),
+                                      show_title or "", re.I))
+        if any(looks_like_person(p) for p in parts) and not in_title:
             # "Jim & Jane Doe" stays whole; "Jane Doe | Doe Law Group" keeps the person
             if len(parts) > 1 and not COMPANY_WORDS.search(cand):
                 return cand, ""
@@ -755,16 +810,19 @@ def has_mx(domain, cache={}):
     return cache[domain]
 
 
-def rank_emails(cands, company_domains, host_names=(), brand=()):
+def rank_emails(cands, company_domains, host_names=(), brand=(), host=""):
     host_parts = {p.lower() for h in host_names for p in re.findall(r"[A-Za-z]{3,}", h or "")}
-    person_parts = {p.lower() for h in host_names if looks_like_person(h)
+    # the colleague check uses only the chosen host (a person), not feed owner fields
+    person_parts = {p.lower() for h in ([host] if host else []) if looks_like_person(h)
                     for p in re.findall(r"[A-Za-z]{3,}", h or "")}
     ranked = []
     for email, info in cands.items():
         local, dom = email.split("@", 1)
         score = {"rss_owner": 3, "website": 2, "episode_notes": 2}.get(info["source"], 1)
-        if info["source"] == "rss_owner" and company_domains and dom not in company_domains \
-                and dom not in FREEMAIL:
+        hosts_own = bool(person_parts) and any(p in local.lower() for p in person_parts)
+        other_firm_owner = info["source"] == "rss_owner" and company_domains and \
+            dom not in company_domains and dom not in FREEMAIL and not hosts_own
+        if other_firm_owner:
             score -= 2  # feed owner at another firm's domain: often the producer, not the host
         if dom in company_domains:
             score += 2
@@ -800,8 +858,7 @@ def rank_emails(cands, company_domains, host_names=(), brand=()):
                                 if AVOID_LOCAL.match(local) else
                                 "feed owner at a different domain from the show's site; may be a "
                                 "producer or network, confirm"
-                                if info["source"] == "rss_owner" and company_domains
-                                and dom not in company_domains and dom not in FREEMAIL else
+                                if other_firm_owner else
                                 "named address that is not the host's; may belong to a colleague, "
                                 "address the email to its owner or find the host's own"
                                 if colleague else ""),
@@ -912,7 +969,7 @@ def process(row, country="uk"):
         out["active"] = None
     out["latest_title"] = feed["latest_title"]
     out["host"], host_note = pick_host(row.get("host"), feed["author"], feed["owner_name"],
-                                       feed.get("title") or show)
+                                       feed.get("title") or show, feed["owner_email"])
     if host_note:
         out["issues"].append(host_note)
 
@@ -930,6 +987,14 @@ def process(row, country="uk"):
     for u in (feed["link"], given_url):
         if u and u.startswith("http") and not is_hosting(u):
             sites.append(u)
+    notes_site = ""
+    if not sites:
+        # the feed links only to its hosting platform: use the site its episode notes link to
+        notes_site = site_from_notes(feed["notes"], [feed.get("title") or show, feed["author"],
+                                                     feed["owner_name"], out["host"]])
+        if notes_site:
+            sites.append(notes_site)
+            out["issues"].append(f"website taken from links in the episode notes: {domain_of(notes_site)}")
     od = domain_of(feed["owner_email"]) if feed["owner_email"] else ""
     if od and od not in FREEMAIL and not any(od.endswith(h) for h in HOSTING_DOMAINS):
         sites.append(f"https://{od}")
@@ -981,7 +1046,7 @@ def process(row, country="uk"):
                                   [d.split(".")[0] for d in seen_dom])
     # The show's own domains come from its feed link or the given page. The feed owner's
     # domain is crawled too, but it is not counted as the show's own: it is often the producer's.
-    show_dom = {domain_of(u) for u in (feed["link"], given_url)
+    show_dom = {domain_of(u) for u in (feed["link"], given_url, notes_site)
                 if u and u.startswith("http") and not is_hosting(u)}
     src = merged.get("matched_src", "")
     if prof and src and show_dom and src not in show_dom:
@@ -1010,7 +1075,8 @@ def process(row, country="uk"):
     brand = brand_words(row.get("show") or "", feed.get("title") or "",
                         *[d.rsplit(".", 1)[0] for d in (show_dom or set())])
     ranked = rank_emails(cands, show_dom or (seen_dom | ({od} if od else set())),
-                         [row.get("host") or "", feed["owner_name"]], brand)
+                         [row.get("host") or "", out["host"] or "", feed["owner_name"]], brand,
+                         out["host"] or "")
     out["emails"] = ranked
     out["best_email"] = ranked[0]["email"] if ranked and ranked[0]["score"] > 0 else None
     out["contact_first_name"] = contact_first_name(out["best_email"], out["host"], brand) \

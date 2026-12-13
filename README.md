@@ -69,6 +69,15 @@ own. This is only checked when the host is a known person, and never for role ad
 (info@, ops@, bookings@...) or addresses built from the show's or firm's name
 (theshowname@, show.name.here@, ...enterprises@).
 
+When a feed links only to its hosting platform (Acast, Captivate, Transistor...), the website
+is taken from the episode notes: the domain they link to most (subdomains counted together),
+if it shares a word with the show, author or owner, or no other site is linked even half as
+often. `issues` says so. The host must be a person: a name that is part of the show title
+("Acme Training" of "Acme Training Podcast") counts only when the feed owner's address uses
+it or the title says "Name's ..." or "with Name". The feed owner's address is not treated as
+another firm's when it carries the host's name. finance@, payroll@ and orders@ rank with
+other back-office addresses.
+
 Extra columns for writing the email:
 - `host_first_name`: the host's first name, titles removed. Blank when the host is not a
   person or only an initial is known ("J. Doe").
@@ -144,6 +153,17 @@ More `crawl` rules:
   (Jo Ann = JOANN), common nicknames (Bill = WILLIAM, Nate = NATHANIEL, Mike = MICHAEL) and middle
   names on the license record (Ann Doe = DOE, JANE ANN). License match then says
   "yes (name variant: ...)". In Texas, a name not found as typed is searched by each surname part.
+- Role lines ("title services", "loan officer") are read only from the person's own profile
+  text, with menus, header and footer removed; a role found on most profiles is the site's,
+  not each person's.
+- The homepage is read too: agent cards there often carry the agents' own addresses. An
+  address goes to the one agent whose name it carries, if they have none yet.
+- A shared address goes only to the agent it names. A short form must be the start of the
+  first name or a known nickname (kat@ for Katherine; josh@ is not Jose). A name in quotes
+  or brackets counts as the name the agent goes by (tj@ for Kai "TJ" Doe).
+- A page that refuses the tool (HTTP 401, 403, 429, 503) or shows a bot check is reported
+  as refused. It is never retried in a browser. An agent's website that refuses the tool is
+  "Not checked", not "Broken".
 - Status "Find licence": the agent has an email and fits, but the license is not confirmed
   (not found, surname only, or licensed with another firm). License match says which. When
   one license on the roster shares an unusual first name, it is named as "possible: ..."
