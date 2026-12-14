@@ -163,7 +163,17 @@ def domain_of(url_or_email):
 NOT_SHOW_SITE = ("youtu.be", "amzn.to", "amazon.com", "amazon.co.uk", "bit.ly", "tinyurl.com",
                  "wikipedia.org", "gov.uk", "nhs.uk", "bbc.co.uk", "zoom.us", "pootle.app",
                  "podtrac.com", "chrt.fm", "pdst.fm", "mgln.ai", "goo.gl", "forms.gle",
-                 "threads.net", "wa.me", "ow.ly", "lnkd.in", "github.com", "wordpress.com")
+                 "threads.net", "wa.me", "ow.ly", "lnkd.in", "github.com", "wordpress.com",
+                 # link shorteners, QR-code and link-in-bio services
+                 "cutt.ly", "bitly.com", "rb.gy", "t.co", "buff.ly", "shorturl.at", "tiny.cc",
+                 "is.gd", "rebrand.ly", "qrco.de", "uniqode.com", "beaconstac.com", "linktr.ee",
+                 "beacons.ai", "lnk.bio", "tap.bio", "linkin.bio", "msha.ke", "snipfeed.co",
+                 "hoo.be", "bio.link", "flowcode.com", "qr-code-generator.com", "short.io",
+                 "smarturl.it", "geni.us", "lnk.to", "ffm.to", "fanlink.to", "pod.link",
+                 "calendly.com", "eventbrite.com", "docs.google.com", "drive.google.com",
+                 "dropbox.com", "paypal.com", "paypal.me", "venmo.com", "cash.app",
+                 "facebook.com", "instagram.com", "linkedin.com", "twitter.com", "x.com",
+                 "tiktok.com", "youtube.com", "apple.com", "spotify.com", "google.com")
 
 
 def registered_domain(d):
@@ -233,6 +243,12 @@ def is_hosting_email(e):
     return any(dom == h or dom.endswith("." + h) for h in HOSTING_EMAIL_DOMAINS)
 
 
+# Regulators and government bodies named in privacy policies ("complain to the ICO at ...")
+REGULATOR_EMAIL = re.compile(
+    r"@(?:[a-z0-9-]+\.)*(?:gov|gov\.uk|mil|ico\.org\.uk|fca\.org\.uk|ofcom\.org\.uk|"
+    r"sra\.org\.uk|asa\.org\.uk|ftc\.gov|edpb\.europa\.eu|europa\.eu)$", re.I)
+
+
 def extract_emails(text):
     if not text:
         return set()
@@ -245,7 +261,7 @@ def extract_emails(text):
     for e in EMAIL_RE.findall(t):
         e = e.strip(".").lower()
         if not JUNK_EMAIL.search(e) and not PLACEHOLDER_EMAIL.search(e) \
-                and not is_hosting_email(e):
+                and not is_hosting_email(e) and not REGULATOR_EMAIL.search(e):
             found.add(e)
     return found
 
@@ -254,7 +270,11 @@ def emails_from_html(html_text):
     soup = BeautifulSoup(html_text, "lxml")
     found = set()
     for a in soup.select("a[href^=mailto]"):
-        found |= extract_emails(a["href"][7:].split("?")[0])
+        href = extract_emails(a["href"][7:].split("?")[0])
+        shown = extract_emails(a.get_text(" "))
+        # a typo in the link ("mailto:nfo@" under the text "info@") is the site's slip: the
+        # address readers see is the published one
+        found |= shown if shown and not (shown & href) else href
     for el in soup.select("[data-cfemail]"):
         found |= extract_emails(decode_cfemail(el["data-cfemail"]))
     for a in soup.select("a[href*='/cdn-cgi/l/email-protection#']"):
@@ -625,7 +645,10 @@ COMPANY_WORDS = re.compile(
     r"foundation|club|hq|official|the|solicitors|accountants|accountancy|recruitment|dental|"
     r"clinic|estates?|properties|property|lettings|homes|international|uk|global|trust|"
     r"council|university|college|school|charity|centre|center|systems|technologies|tech|"
-    r"digital|labs?|works|collective|hub|insights|training|coaching)\b", re.I)
+    r"digital|labs?|works|collective|hub|insights|training|coaching|planning|planners?|"
+    r"partnership|manager|retirement|insurance|investments?|advisory|ventures|brands|builders|"
+    r"consultants|consultancy|roofing|landscaping|construction|contractors|software|logistics|"
+    r"nerds|geeks|guys|experts|pros|crew|squad|therapy|medical|healthcare|wellness|nation)\b", re.I)
 
 
 def looks_like_person(name):
@@ -644,6 +667,33 @@ ENTITY_STOP = {"llc", "inc", "corp", "corporation", "incorporated", "pllc", "llp
                "of", "company", "group", "services", "solutions", "partners", "associates",
                "podcast", "show", "media", "llc.", "inc.", "pc", "co", "us", "usa", "america",
                "american", "national", "global", "international", "financial", "law", "firm"}
+
+
+ENTITY_LEAD = {"a", "an", "this", "information", "conditions", "terms", "copyright", "privacy",
+               "policy", "rights", "reserved", "all", "contact", "about", "home", "menu", "site",
+               "website", "page", "disclaimer", "disclosures", "notice", "legal", "c", "if",
+               "our", "we", "by", "for", "from", "with", "and", "or", "to", "at", "is", "are",
+               "copyrighted", "visit", "call", "email", "owned", "operated", "provided", "see"}
+
+
+def clean_entity(name):
+    """'2026 The Acme Group, LLC' -> 'The Acme Group, LLC'; 'is copyrighted by Acme, Inc.' ->
+    'Acme, Inc.': drop the page words that run into the name (years, the copyright sign,
+    lowercase words, 'Information', 'Conditions' ...). Blank when only the suffix is left."""
+    words = name.replace("\u00a9", " ").replace("(c)", " ").replace("(C)", " ").split()
+    # a sentence ending inside the match ("... James. Acme, LLC") starts the name afresh
+    for i, w in enumerate(words[:-1]):
+        if re.fullmatch(r"[A-Za-z]{3,}[.!?:]", w) and not re.fullmatch(r"(?i)(inc|corp|co|ltd|bros|mrs|sen|rep|gov|mtn|ave)\.", w):
+            words = words[i + 1:] if i + 1 < len(words) else words
+            break
+    while words and (re.fullmatch(r"[\d\-\u2013,.]+", words[0]) or not words[0][:1].isupper()
+                     and not words[0][:1].isdigit()
+                     or words[0].lower().strip(",.:") in ENTITY_LEAD):
+        words.pop(0)
+    out = " ".join(words)
+    rest = re.sub(r",?\s*(LLC|L\.L\.C\.|Inc\.?|Incorporated|Corp\.?|Corporation|PLLC|LLP|P\.C\.)$",
+                  "", out).strip(" ,")
+    return out if re.search(r"[A-Za-z]{2,}", rest) else ""
 
 
 def us_entity_belongs(name, show, feed, host, domains):
@@ -811,7 +861,10 @@ def has_mx(domain, cache={}):
 
 
 def rank_emails(cands, company_domains, host_names=(), brand=(), host=""):
-    host_parts = {p.lower() for h in host_names for p in re.findall(r"[A-Za-z]{3,}", h or "")}
+    # only names of people: a feed owner field like "Acme Partnership" would otherwise make
+    # every acme...@ address look like the host's own
+    host_parts = {p.lower() for h in host_names if looks_like_person(h or "")
+                  for p in re.findall(r"[A-Za-z]{3,}", h or "")}
     # the colleague check uses only the chosen host (a person), not feed owner fields
     person_parts = {p.lower() for h in ([host] if host else []) if looks_like_person(h)
                     for p in re.findall(r"[A-Za-z]{3,}", h or "")}
@@ -820,8 +873,13 @@ def rank_emails(cands, company_domains, host_names=(), brand=(), host=""):
         local, dom = email.split("@", 1)
         score = {"rss_owner": 3, "website": 2, "episode_notes": 2}.get(info["source"], 1)
         hosts_own = bool(person_parts) and any(p in local.lower() for p in person_parts)
-        other_firm_owner = info["source"] == "rss_owner" and company_domains and \
-            dom not in company_domains and dom not in FREEMAIL and not hosts_own
+        # the feed owner's address, or an address found only on the feed owner's site, at a
+        # firm other than the show's own (a producer, network or marketing partner)
+        def ours(d):
+            return any(d == c or d.endswith("." + c) or c.endswith("." + d) for c in company_domains)
+        other_firm_owner = company_domains and dom not in FREEMAIL and not hosts_own and \
+            not ours(dom) and (info["source"] == "rss_owner" or info["source"] == "website"
+                               and not ours(domain_of(info.get("where") or "")))
         if other_firm_owner:
             score -= 2  # feed owner at another firm's domain: often the producer, not the host
         if dom in company_domains:
@@ -856,8 +914,10 @@ def rank_emails(cands, company_domains, host_names=(), brand=(), host=""):
                                 if producer and not (company_domains and dom in company_domains) else
                                 "role address for support, legal or privacy, not business enquiries"
                                 if AVOID_LOCAL.match(local) else
-                                "feed owner at a different domain from the show's site; may be a "
-                                "producer or network, confirm"
+                                ("feed owner at a different domain from the show's site; may be a "
+                                 "producer or network, confirm" if info["source"] == "rss_owner" else
+                                 "found on another firm's site (the feed owner's), not the show's "
+                                 "own; may be a producer, network or marketing partner, confirm")
                                 if other_firm_owner else
                                 "named address that is not the host's; may belong to a colleague, "
                                 "address the email to its owner or find the host's own"
@@ -1016,20 +1076,31 @@ def process(row, country="uk"):
                 merged["co_src"].setdefault(item, d)
         merged["pages"] += crawl["pages"]
         merged["text"] += crawl["text"]
+        merged.setdefault("text_by", {})[d] = crawl["text"]
     out["websites"] = sorted(seen_dom)
     merged["domains"] = sorted(seen_dom)
 
     # company
     if country == "us":
+        # The feed owner's domain, when it is another firm's (a producer, network or marketing
+        # partner) and not the host's own address, is no evidence of the show's company.
+        own = {domain_of(u) for u in (feed["link"], given_url, notes_site)
+               if u and u.startswith("http") and not is_hosting(u)}
+        host_bits = [w.lower() for w in re.findall(r"[A-Za-z]{3,}", out["host"] or "")]
+        owner_local = (feed["owner_email"] or "").split("@")[0].lower()
+        skip = {od} if od and own and od not in own and not any(w in owner_local for w in host_bits) \
+            else set()
+        ent_text = " ".join(t for d, t in merged.get("text_by", {}).items() if d not in skip)
         names = sorted({re.sub(r"\s+", " ", m).strip()
-                        for m in US_ENTITY_RE.findall(merged["text"])}, key=len)
+                        for m in US_ENTITY_RE.findall(ent_text)}, key=len)
         out["company"] = None
         # page text often runs into the name, so keep its last 5 words
         names = [re.sub(r"^(?:and|the|by|of|from|at|&)\s+", "", " ".join(n.split()[-5:]), flags=re.I)
                  for n in names]
-        names = list({n.lower(): n for n in reversed(names)}.values())[::-1]  # one per spelling
+        names = [c for c in (clean_entity(n) for n in names) if c]
+        names = list({n.lower().rstrip("."): n for n in reversed(names)}.values())[::-1]  # one per spelling
         out["us_entity"] = "; ".join(dict.fromkeys(
-            [n for n in names if us_entity_belongs(n, show, feed, out["host"], seen_dom)][:3]))
+            [n for n in names if us_entity_belongs(n, show, feed, out["host"], seen_dom - skip)][:3]))
         out["pecr"] = ("US: CAN-SPAM applies (truthful subject and sender, "
                        "postal address, working opt-out)")
         prof, how = None, ""

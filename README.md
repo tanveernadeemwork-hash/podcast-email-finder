@@ -78,6 +78,19 @@ it or the title says "Name's ..." or "with Name". The feed owner's address is no
 another firm's when it carries the host's name. finance@, payroll@ and orders@ rank with
 other back-office addresses.
 
+Link shorteners, QR-code and link-in-bio services (bit.ly, cutt.ly, linktr.ee, ...) and
+social sites are never taken as the show's website. When a site's mailto link and the
+address shown in its text differ (a typo such as `mailto:nfo@` under the text `info@`), the
+shown address is kept. Regulator and government addresses (`.gov`, `.gov.uk`, the ICO and
+similar, often named in privacy policies) are dropped. Feed author and owner fields made of
+business words ("Acme Retirement Planning", "Policy Nerds", "Lease Manager") are not taken
+as the host. When the feed owner's address is at another firm (a producer, network or
+marketing partner) and the show has its own site, addresses found only on that firm's site
+get the `email_note` "found on another firm's site (the feed owner's) ... confirm", rank
+below the show's own, and its LLC / Inc names are left out of `company_match`. LLC / Inc
+names are cleaned of page words that run into them ("2026 Acme, LLC", "is copyrighted by
+Acme, Inc.", "Conditions for Acme LLC" all give the Acme name).
+
 Extra columns for writing the email:
 - `host_first_name`: the host's first name, titles removed. Blank when the host is not a
   person or only an initial is known ("J. Doe").
